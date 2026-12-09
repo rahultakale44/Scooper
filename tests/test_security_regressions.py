@@ -88,9 +88,7 @@ class TestUnsafeRegistryBypass:
             ModelResponse(
                 response_type="tool_calls",
                 content="Using dangerous tool",
-                tool_calls=[
-                    ToolCall(id="call-1", name="dangerous_tool", arguments={})
-                ],
+                tool_calls=[ToolCall(id="call-1", name="dangerous_tool", arguments={})],
                 finish_reason="tool_calls",
                 token_count=10,
             ),
@@ -139,8 +137,7 @@ class TestUnsafeRegistryBypass:
                 response_type="tool_calls",
                 content="Calling tools",
                 tool_calls=[
-                    ToolCall(id=f"call-{i}", name="safe_tool", arguments={})
-                    for i in range(5)
+                    ToolCall(id=f"call-{i}", name="safe_tool", arguments={}) for i in range(5)
                 ],
                 finish_reason="tool_calls",
                 token_count=10,
@@ -182,9 +179,7 @@ class TestUnsafeRegistryBypass:
             ModelResponse(
                 response_type="tool_calls",
                 content="Using tool",
-                tool_calls=[
-                    ToolCall(id="call-1", name="dangerous_tool", arguments={})
-                ],
+                tool_calls=[ToolCall(id="call-1", name="dangerous_tool", arguments={})],
                 finish_reason="tool_calls",
                 token_count=10,
             ),
@@ -349,7 +344,7 @@ class TestPermissionEnforcement:
 
     @pytest.mark.asyncio
     async def test_denylist_blocks_tool(self):
-        """Test that denylist correctly blocks denied tools."""
+        """Test that denylist correctly blocks denied tools and stops execution."""
         registry = ToolRegistry()
         registry.register(SafeTool())
 
@@ -385,13 +380,13 @@ class TestPermissionEnforcement:
 
         result = await executor.execute(agent, "Use tool")
 
-        # Tool should be blocked - execution completes but tool failed
-        assert result.success is True  # Execution itself completes
-        # The tool call resulted in an error message back to the model
+        # Tool is denied — execution must stop with permission_denied stop_reason
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
 
     @pytest.mark.asyncio
     async def test_approval_required_without_callback_fails_closed(self):
-        """Test that approval-required tools fail without approval mechanism."""
+        """Test that approval-required tools stop execution without approval mechanism."""
         registry = ToolRegistry()
         registry.register(DangerousTool())
 
@@ -402,9 +397,7 @@ class TestPermissionEnforcement:
             ModelResponse(
                 response_type="tool_calls",
                 content="Using tool",
-                tool_calls=[
-                    ToolCall(id="call-1", name="dangerous_tool", arguments={})
-                ],
+                tool_calls=[ToolCall(id="call-1", name="dangerous_tool", arguments={})],
                 finish_reason="tool_calls",
                 token_count=10,
             ),
@@ -429,9 +422,10 @@ class TestPermissionEnforcement:
 
         result = await executor.execute(agent, "Use dangerous tool")
 
-        # Should complete with tool error (fail closed)
-        assert result.success is True
-        # The error was returned as a message to the model
+        # Must stop — not silently continue as a tool error message
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
+        assert "approval" in result.error.lower()
 
 
 # SECURITY REGRESSION TEST 5: Execution Limit Boundary
@@ -454,8 +448,7 @@ class TestExecutionLimits:
                 response_type="tool_calls",
                 content="Calling",
                 tool_calls=[
-                    ToolCall(id=f"call-{i}", name="safe_tool", arguments={})
-                    for i in range(3)
+                    ToolCall(id=f"call-{i}", name="safe_tool", arguments={}) for i in range(3)
                 ],
                 finish_reason="tool_calls",
                 token_count=10,
@@ -499,8 +492,7 @@ class TestExecutionLimits:
                 response_type="tool_calls",
                 content="Calling",
                 tool_calls=[
-                    ToolCall(id=f"call-{i}", name="safe_tool", arguments={})
-                    for i in range(4)
+                    ToolCall(id=f"call-{i}", name="safe_tool", arguments={}) for i in range(4)
                 ],
                 finish_reason="tool_calls",
                 token_count=10,
@@ -530,3 +522,317 @@ class TestExecutionLimits:
         assert result.success is False
         assert result.stop_reason == "tool_limit_exceeded"
         assert "Maximum tool calls" in result.error
+
+
+# SECURITY REGRESSION TEST 6: Permission Errors Must Not Be Swallowed
+# (Fix verified: 2026-12-09 — executor now re-raises ToolPermissionDeniedError,
+#  ToolApprovalRequiredError, and ToolApprovalDeniedError instead of converting
+#  them to silent tool-error messages.)
+
+
+class TestPermissionErrorPropagation:
+    """Permission errors from SafeToolRegistry must stop execution and surface
+    as a distinct stop_reason, not be silently converted to tool messages.
+
+    Prior to the fix: all three permission exception types fell through to
+    `except Exception` in _execute_tool_call and were returned to the model
+    as an ordinary tool error message.  The model could then retry the call.
+    After the fix: they are re-raised and caught at the outer execute() level
+    with stop_reason == "tool_permission_denied".
+    """
+
+    @pytest.mark.asyncio
+    async def test_denylist_stops_execution_not_feeds_model(self):
+        """REGRESSION: ToolPermissionDeniedError must stop execution, not feed model.
+
+        Before fix: denied tool call was returned to the model as an error
+        message; execution continued and the model could retry.
+        After fix: execution stops with stop_reason='tool_permission_denied'.
+        """
+        # Script: tool call, then text (the second response should NOT be reached)
+        scripted_responses = [
+            ModelResponse(
+                response_type="tool_calls",
+                content="Trying denied tool",
+                tool_calls=[ToolCall(id="call-1", name="safe_tool", arguments={})],
+                finish_reason="tool_calls",
+                token_count=10,
+            ),
+            ModelResponse(
+                response_type="text",
+                content="Retried after denial — this should not be reached",
+                finish_reason="completed",
+                token_count=5,
+            ),
+        ]
+
+        registry = ToolRegistry()
+        registry.register(SafeTool())
+
+        policy = ToolPermissionPolicy(denylist={"safe_tool"})
+        safe_registry = SafeToolRegistry(registry, policy=policy)
+
+        provider = FakeModelProvider(scripted_responses=scripted_responses)
+        config = ScooperConfig(log_level="ERROR")
+        executor = AgentExecutor(config, provider, tool_registry=safe_registry)
+
+        model_config = ModelProviderConfig(
+            provider_type="fake",
+            base_url="http://localhost:8000",
+            model_name="test",
+        )
+        agent = Agent(AgentConfig(name="test", provider_config=model_config))
+
+        result = await executor.execute(agent, "Use safe_tool")
+
+        # Execution must stop — not succeed and not reach the second response
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
+        assert "denied" in result.error.lower() or "policy" in result.error.lower()
+
+    @pytest.mark.asyncio
+    async def test_approval_required_no_handler_stops_execution(self):
+        """REGRESSION: ToolApprovalRequiredError must stop execution.
+
+        Before fix: 'requires approval but no policy is configured' was returned
+        as a tool message to the model.
+        After fix: execution stops with stop_reason='tool_permission_denied'.
+        """
+        scripted_responses = [
+            ModelResponse(
+                response_type="tool_calls",
+                content="Using approval-required tool",
+                tool_calls=[ToolCall(id="call-1", name="dangerous_tool", arguments={})],
+                finish_reason="tool_calls",
+                token_count=10,
+            ),
+            ModelResponse(
+                response_type="text",
+                content="Got through without approval — should not happen",
+                finish_reason="completed",
+                token_count=5,
+            ),
+        ]
+
+        registry = ToolRegistry()
+        registry.register(DangerousTool())
+
+        # SafeToolRegistry with NO policy (no approval callback)
+        safe_registry = SafeToolRegistry(registry)
+
+        provider = FakeModelProvider(scripted_responses=scripted_responses)
+        config = ScooperConfig(log_level="ERROR")
+        executor = AgentExecutor(config, provider, tool_registry=safe_registry)
+
+        model_config = ModelProviderConfig(
+            provider_type="fake",
+            base_url="http://localhost:8000",
+            model_name="test",
+        )
+        agent = Agent(AgentConfig(name="test", provider_config=model_config))
+
+        result = await executor.execute(agent, "Use dangerous_tool")
+
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
+        assert "approval" in result.error.lower()
+
+    @pytest.mark.asyncio
+    async def test_approval_denied_stops_execution(self):
+        """REGRESSION: ToolApprovalDeniedError must stop execution.
+
+        A human (or automated callback) explicitly denying approval must halt
+        the run, not give the model another chance to try a different call.
+        """
+        from scooper.tools.permissions import ApprovalRequest
+
+        scripted_responses = [
+            ModelResponse(
+                response_type="tool_calls",
+                content="Using dangerous tool",
+                tool_calls=[ToolCall(id="call-1", name="dangerous_tool", arguments={})],
+                finish_reason="tool_calls",
+                token_count=10,
+            ),
+            ModelResponse(
+                response_type="text",
+                content="Reached second response — should not happen",
+                finish_reason="completed",
+                token_count=5,
+            ),
+        ]
+
+        registry = ToolRegistry()
+        registry.register(DangerousTool())
+
+        async def deny_all(request: ApprovalRequest) -> bool:
+            return False  # Explicit denial
+
+        from scooper.tools.permissions import ToolPermissionPolicy
+
+        policy = ToolPermissionPolicy(approval_callback=deny_all)
+        safe_registry = SafeToolRegistry(registry, policy=policy)
+
+        provider = FakeModelProvider(scripted_responses=scripted_responses)
+        config = ScooperConfig(log_level="ERROR")
+        executor = AgentExecutor(config, provider, tool_registry=safe_registry)
+
+        model_config = ModelProviderConfig(
+            provider_type="fake",
+            base_url="http://localhost:8000",
+            model_name="test",
+        )
+        agent = Agent(AgentConfig(name="test", provider_config=model_config))
+
+        result = await executor.execute(agent, "Use dangerous_tool")
+
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
+        assert "approv" in result.error.lower() or "denied" in result.error.lower()
+
+    @pytest.mark.asyncio
+    async def test_permission_denied_propagates_in_persistent_executor(self):
+        """REGRESSION: Same fix applies to PersistentAgentExecutor."""
+        scripted_responses = [
+            ModelResponse(
+                response_type="tool_calls",
+                content="Using denied tool",
+                tool_calls=[ToolCall(id="call-1", name="safe_tool", arguments={})],
+                finish_reason="tool_calls",
+                token_count=10,
+            ),
+            ModelResponse(
+                response_type="text",
+                content="Should not reach here",
+                finish_reason="completed",
+                token_count=5,
+            ),
+        ]
+
+        registry = ToolRegistry()
+        registry.register(SafeTool())
+
+        policy = ToolPermissionPolicy(denylist={"safe_tool"})
+        safe_registry = SafeToolRegistry(registry, policy=policy)
+
+        provider = FakeModelProvider(scripted_responses=scripted_responses)
+        config = ScooperConfig(log_level="ERROR")
+        executor = PersistentAgentExecutor(config, provider, tool_registry=safe_registry)
+
+        model_config = ModelProviderConfig(
+            provider_type="fake",
+            base_url="http://localhost:8000",
+            model_name="test",
+        )
+        agent = Agent(AgentConfig(name="test", provider_config=model_config))
+
+        result = await executor.execute(agent, "Use safe_tool")
+
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
+
+
+# SECURITY REGRESSION TEST 7: ScooperConfig.max_tool_calls_per_execution is not enforced
+# by executors.
+
+
+class TestConfigFieldNotEnforced:
+    """ScooperConfig.max_tool_calls_per_execution is intentionally NOT wired into
+    the executor — enforcement lives in SafeToolRegistry.  This test documents
+    that gap so it cannot accidentally be treated as an enforcement mechanism.
+    """
+
+    @pytest.mark.asyncio
+    async def test_config_max_tool_calls_field_has_no_executor_effect(self):
+        """DOCUMENTATION: ScooperConfig.max_tool_calls_per_execution is not enforced.
+
+        Setting max_tool_calls_per_execution=1 in ScooperConfig does NOT limit
+        tool calls.  Developers must wire it into SafeToolRegistry explicitly.
+        """
+        scripted_responses = [
+            ModelResponse(
+                response_type="tool_calls",
+                content="Calling tools",
+                tool_calls=[
+                    ToolCall(id="call-1", name="safe_tool", arguments={}),
+                    ToolCall(id="call-2", name="safe_tool", arguments={}),
+                    ToolCall(id="call-3", name="safe_tool", arguments={}),
+                ],
+                finish_reason="tool_calls",
+                token_count=10,
+            ),
+            ModelResponse(
+                response_type="text",
+                content="Done",
+                finish_reason="completed",
+                token_count=5,
+            ),
+        ]
+
+        registry = ToolRegistry()
+        registry.register(SafeTool())
+
+        provider = FakeModelProvider(scripted_responses=scripted_responses)
+
+        # max_tool_calls_per_execution=1 in config — but NOT wired to anything
+        config = ScooperConfig(log_level="ERROR", max_tool_calls_per_execution=1)
+        executor = AgentExecutor(config, provider, tool_registry=registry)
+
+        model_config = ModelProviderConfig(
+            provider_type="fake",
+            base_url="http://localhost:8000",
+            model_name="test",
+        )
+        agent = Agent(AgentConfig(name="test", provider_config=model_config))
+
+        result = await executor.execute(agent, "Use tools")
+
+        # All 3 calls succeed — the config field has NO effect on its own
+        assert result.success is True
+        assert result.tool_calls_made == 3
+        # To enforce limits, use: SafeToolRegistry(registry, max_tool_calls_per_execution=1)
+
+    @pytest.mark.asyncio
+    async def test_safe_registry_enforces_limit_independent_of_config(self):
+        """SafeToolRegistry enforces its own limit regardless of ScooperConfig value."""
+        scripted_responses = [
+            ModelResponse(
+                response_type="tool_calls",
+                content="Calling tools",
+                tool_calls=[
+                    ToolCall(id="call-1", name="safe_tool", arguments={}),
+                    ToolCall(id="call-2", name="safe_tool", arguments={}),
+                ],
+                finish_reason="tool_calls",
+                token_count=10,
+            ),
+            ModelResponse(
+                response_type="text",
+                content="Done",
+                finish_reason="completed",
+                token_count=5,
+            ),
+        ]
+
+        registry = ToolRegistry()
+        registry.register(SafeTool())
+
+        # Limit from SafeToolRegistry, not from ScooperConfig
+        safe_registry = SafeToolRegistry(registry, max_tool_calls_per_execution=1)
+
+        provider = FakeModelProvider(scripted_responses=scripted_responses)
+        # ScooperConfig has no limit set — enforcement is entirely from SafeToolRegistry
+        config = ScooperConfig(log_level="ERROR")
+        executor = AgentExecutor(config, provider, tool_registry=safe_registry)
+
+        model_config = ModelProviderConfig(
+            provider_type="fake",
+            base_url="http://localhost:8000",
+            model_name="test",
+        )
+        agent = Agent(AgentConfig(name="test", provider_config=model_config))
+
+        result = await executor.execute(agent, "Use tools")
+
+        assert result.success is False
+        assert result.stop_reason == "tool_limit_exceeded"

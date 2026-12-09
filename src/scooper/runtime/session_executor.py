@@ -7,7 +7,13 @@ enabling conversations to be saved, loaded, and resumed across program runs.
 import logging
 
 from scooper.config import ScooperConfig
-from scooper.exceptions import ExecutionLimitExceededError, SessionError
+from scooper.exceptions import (
+    ExecutionLimitExceededError,
+    SessionError,
+    ToolApprovalDeniedError,
+    ToolApprovalRequiredError,
+    ToolPermissionDeniedError,
+)
 from scooper.models.base import Message, ModelProvider
 from scooper.persistence.session_store import Session, SessionStore
 from scooper.runtime.agent import Agent
@@ -303,6 +309,16 @@ class PersistentAgentExecutor(AgentExecutor):
                 success=False,
                 iterations=iteration_count,
                 stop_reason="tool_limit_exceeded",
+                tool_calls_made=tool_calls_made,
+                error=str(e),
+            )
+
+        except (ToolPermissionDeniedError, ToolApprovalRequiredError, ToolApprovalDeniedError) as e:
+            logger.error(f"Tool permission or approval failure stopped execution: {e}")
+            return ExecutionResult(
+                success=False,
+                iterations=iteration_count,
+                stop_reason="tool_permission_denied",
                 tool_calls_made=tool_calls_made,
                 error=str(e),
             )

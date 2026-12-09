@@ -42,7 +42,13 @@ class ScooperConfig(BaseModel):
     max_tool_calls_per_execution: int = Field(
         default=0,
         ge=0,
-        description="Maximum tool calls per execution (0 = unlimited)",
+        description=(
+            "Maximum tool calls per execution (0 = unlimited). "
+            "NOTE: This field is NOT automatically enforced by AgentExecutor or "
+            "PersistentAgentExecutor. To enforce limits, pass this value explicitly "
+            "to SafeToolRegistry(max_tool_calls_per_execution=...) and use that "
+            "registry with the executor."
+        ),
     )
 
     @field_validator("log_level")

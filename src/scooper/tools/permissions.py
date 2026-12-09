@@ -145,9 +145,7 @@ class ToolPermissionPolicy:
         # If allowlist is configured, tool must be on it
         if self.allowlist is not None and tool_name not in self.allowlist:
             logger.warning(f"Tool '{tool_name}' not in allowlist")
-            raise ToolPermissionDeniedError(
-                f"Tool '{tool_name}' is not in the allowed tools list"
-            )
+            raise ToolPermissionDeniedError(f"Tool '{tool_name}' is not in the allowed tools list")
 
         logger.debug(f"Tool '{tool_name}' permitted by policy")
 
@@ -214,4 +212,3 @@ class ToolPermissionPolicy:
             return False
 
         return not (self.allowlist is not None and tool_name not in self.allowlist)
-

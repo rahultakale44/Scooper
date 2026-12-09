@@ -298,10 +298,12 @@ Tools can declare their permission requirements:
 ```python
 from scooper.tools import Tool, ToolPermissionLevel
 
+
 class ReadTool(Tool):
     @property
     def permission_level(self) -> ToolPermissionLevel:
         return ToolPermissionLevel.ALLOWED  # No approval needed
+
 
 class DeleteTool(Tool):
     @property
@@ -336,7 +338,7 @@ policy = ToolPermissionPolicy(
 # Option 3: Combined (denylist overrides allowlist)
 policy = ToolPermissionPolicy(
     allowlist={"read_tool", "write_tool", "delete_tool"},
-    denylist={"delete_tool"}  # Denied even though on allowlist
+    denylist={"delete_tool"},  # Denied even though on allowlist
 )
 
 # Wrap registry with policy
@@ -350,16 +352,18 @@ Require human approval for sensitive operations:
 ```python
 from scooper.tools.permissions import ApprovalRequest
 
+
 async def approval_callback(request: ApprovalRequest) -> bool:
     """Custom approval logic - could show UI, log audit trail, etc."""
     print(f"Tool: {request.tool_name}")
     print(f"Arguments: {request.arguments}")
     print(f"Session: {request.session_id}")
-    
+
     # Implement your approval logic
     if request.tool_name == "delete_tool":
         return False  # Deny deletes
     return True  # Approve others
+
 
 policy = ToolPermissionPolicy(approval_callback=approval_callback)
 safe_registry = SafeToolRegistry(registry, policy=policy)
@@ -375,10 +379,7 @@ Prevent runaway tool usage with per-execution limits:
 
 ```python
 # Limit to 5 tool calls per execution
-safe_registry = SafeToolRegistry(
-    registry,
-    max_tool_calls_per_execution=5
-)
+safe_registry = SafeToolRegistry(registry, max_tool_calls_per_execution=5)
 
 # Use with executor
 executor = AgentExecutor(config, model_provider, tool_registry=safe_registry)
@@ -402,10 +403,10 @@ All permission errors can be caught and handled:
 
 ```python
 from scooper.exceptions import (
-    ToolPermissionDeniedError,     # Policy denied tool
-    ToolApprovalRequiredError,     # Needs approval but no handler
-    ToolApprovalDeniedError,       # Approval explicitly denied
-    ExecutionLimitExceededError,   # Hit call limit
+    ToolPermissionDeniedError,  # Policy denied tool
+    ToolApprovalRequiredError,  # Needs approval but no handler
+    ToolApprovalDeniedError,  # Approval explicitly denied
+    ExecutionLimitExceededError,  # Hit call limit
 )
 
 try:
@@ -445,7 +446,7 @@ SafeToolRegistry works with both executors:
 executor = AgentExecutor(
     config=config,
     model_provider=provider,
-    tool_registry=safe_registry  # Use safe registry
+    tool_registry=safe_registry,  # Use safe registry
 )
 
 # With persistent executor (resumable sessions)
@@ -502,10 +503,8 @@ result2 = await executor2.execute(agent, task2)
 policy = ToolPermissionPolicy(
     # Only allow necessary tools
     allowlist={"read_file", "search_docs", "calculate"},
-    
     # Explicitly deny dangerous operations
     denylist={"execute_command", "delete_file", "write_system"},
-    
     # Require approval for writes
     approval_callback=audit_and_approve_callback,
 )

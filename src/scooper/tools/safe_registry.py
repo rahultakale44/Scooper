@@ -166,4 +166,3 @@ class SafeToolRegistry:
             f"calls={self._tool_calls_made}/{self._max_tool_calls or '∞'}"
             f")"
         )
-

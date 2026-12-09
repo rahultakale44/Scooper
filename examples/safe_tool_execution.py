@@ -203,9 +203,7 @@ async def main() -> None:
     # Allowed tool
     print("\n  Executing allowed tool (read_file):")
     try:
-        result = await safe_registry_1.execute(
-            "read_file", ToolInput(filename="data.txt")
-        )
+        result = await safe_registry_1.execute("read_file", ToolInput(filename="data.txt"))
         print(f"    ✓ Success: {result.output}")
     except ToolPermissionDeniedError as e:
         print(f"    ✗ Denied: {e}")
@@ -213,9 +211,7 @@ async def main() -> None:
     # Denied tool
     print("\n  Attempting denied tool (delete_file):")
     try:
-        result = await safe_registry_1.execute(
-            "delete_file", ToolInput(filename="data.txt")
-        )
+        result = await safe_registry_1.execute("delete_file", ToolInput(filename="data.txt"))
         print(f"    ✓ Success: {result.output}")
     except ToolPermissionDeniedError as e:
         print(f"    ✗ Denied: {e}")
@@ -227,9 +223,7 @@ async def main() -> None:
     print("Example 2: Denylist Enforcement")
     print("=" * 70)
 
-    policy_denylist = ToolPermissionPolicy(
-        denylist={"delete_file", "execute_command"}
-    )
+    policy_denylist = ToolPermissionPolicy(denylist={"delete_file", "execute_command"})
     safe_registry_2 = SafeToolRegistry(registry, policy=policy_denylist)
 
     print("\n→ Policy: Denylist = {delete_file, execute_command}")
@@ -237,9 +231,7 @@ async def main() -> None:
     # Allowed tool
     print("\n  Executing allowed tool (read_file):")
     try:
-        result = await safe_registry_2.execute(
-            "read_file", ToolInput(filename="data.txt")
-        )
+        result = await safe_registry_2.execute("read_file", ToolInput(filename="data.txt"))
         print(f"    ✓ Success: {result.output}")
     except ToolPermissionDeniedError as e:
         print(f"    ✗ Denied: {e}")
@@ -247,9 +239,7 @@ async def main() -> None:
     # Denied tool
     print("\n  Attempting denied tool (execute_command):")
     try:
-        result = await safe_registry_2.execute(
-            "execute_command", ToolInput(command="rm -rf /")
-        )
+        result = await safe_registry_2.execute("execute_command", ToolInput(command="rm -rf /"))
         print(f"    ✓ Success: {result.output}")
     except ToolPermissionDeniedError as e:
         print(f"    ✗ Denied: {e}")
@@ -261,9 +251,7 @@ async def main() -> None:
     print("Example 3: Approval Workflow")
     print("=" * 70)
 
-    policy_approval = ToolPermissionPolicy(
-        approval_callback=interactive_approval_callback
-    )
+    policy_approval = ToolPermissionPolicy(approval_callback=interactive_approval_callback)
     safe_registry_3 = SafeToolRegistry(
         registry, policy=policy_approval, session_id="demo-session-001"
     )
@@ -272,9 +260,7 @@ async def main() -> None:
 
     # Tool that doesn't require approval
     print("\n  Executing tool without approval requirement (read_file):")
-    result = await safe_registry_3.execute(
-        "read_file", ToolInput(filename="data.txt")
-    )
+    result = await safe_registry_3.execute("read_file", ToolInput(filename="data.txt"))
     print(f"    ✓ Executed without approval: {result.output}")
 
     # Tool requiring approval - approved
@@ -290,9 +276,7 @@ async def main() -> None:
     # Tool requiring approval - denied
     print("\n  Executing tool with approval requirement (delete_file):")
     try:
-        result = await safe_registry_3.execute(
-            "delete_file", ToolInput(filename="important.txt")
-        )
+        result = await safe_registry_3.execute("delete_file", ToolInput(filename="important.txt"))
         print(f"    ✓ Success after approval: {result.output}")
     except ToolApprovalDeniedError as e:
         print(f"    ✗ Approval denied: {e}")
@@ -311,16 +295,12 @@ async def main() -> None:
     try:
         # Execute 3 tools successfully
         for i in range(1, 4):
-            result = await safe_registry_4.execute(
-                "read_file", ToolInput(filename=f"file{i}.txt")
-            )
+            result = await safe_registry_4.execute("read_file", ToolInput(filename=f"file{i}.txt"))
             print(f"\n  Call {i}/3: ✓ {result.output}")
 
         # Fourth call should fail
         print("\n  Attempting 4th call (exceeds limit):")
-        result = await safe_registry_4.execute(
-            "read_file", ToolInput(filename="file4.txt")
-        )
+        result = await safe_registry_4.execute("read_file", ToolInput(filename="file4.txt"))
         print(f"    ✓ Success: {result.output}")
 
     except ExecutionLimitExceededError as e:
@@ -388,9 +368,7 @@ async def main() -> None:
 
     # Safe tool works
     print("\n  Executing safe tool (read_file):")
-    result = await safe_registry_6.execute(
-        "read_file", ToolInput(filename="data.txt")
-    )
+    result = await safe_registry_6.execute("read_file", ToolInput(filename="data.txt"))
     print(f"    ✓ Success: {result.output}")
 
     # Approval-required tool fails closed

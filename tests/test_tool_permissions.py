@@ -473,7 +473,9 @@ class TestSafeToolIntegration:
 
         # Create executor with safe registry
         config = ScooperConfig(log_level="ERROR", max_iterations=5)
-        executor = AgentExecutor(config=config, model_provider=provider, tool_registry=safe_registry)
+        executor = AgentExecutor(
+            config=config, model_provider=provider, tool_registry=safe_registry
+        )
 
         # Create agent
         model_config = ModelProviderConfig(
@@ -528,7 +530,9 @@ class TestSafeToolIntegration:
         safe_registry = SafeToolRegistry(registry, policy=policy)
 
         config = ScooperConfig(log_level="ERROR", max_iterations=5)
-        executor = AgentExecutor(config=config, model_provider=provider, tool_registry=safe_registry)
+        executor = AgentExecutor(
+            config=config, model_provider=provider, tool_registry=safe_registry
+        )
 
         model_config = ModelProviderConfig(
             provider_type="fake",
@@ -541,9 +545,9 @@ class TestSafeToolIntegration:
         # Execute - tool call should fail
         result = await executor.execute(agent, "Use dangerous tool")
 
-        # Execution should complete but with tool error
-        assert result.success is True  # Execution completes
-        # Tool error is returned as message to the model
+        # Execution should stop, not silently forward the error to the model
+        assert result.success is False
+        assert result.stop_reason == "tool_permission_denied"
 
     @pytest.mark.asyncio
     async def test_executor_exceeds_tool_limit(self):
@@ -580,7 +584,9 @@ class TestSafeToolIntegration:
         safe_registry = SafeToolRegistry(registry, max_tool_calls_per_execution=2)
 
         config = ScooperConfig(log_level="ERROR", max_iterations=5)
-        executor = AgentExecutor(config=config, model_provider=provider, tool_registry=safe_registry)
+        executor = AgentExecutor(
+            config=config, model_provider=provider, tool_registry=safe_registry
+        )
 
         model_config = ModelProviderConfig(
             provider_type="fake",

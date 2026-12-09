@@ -13,8 +13,11 @@ from scooper.config import ScooperConfig
 from scooper.exceptions import (
     ExecutionLimitExceededError,
     RuntimeMaxIterationsError,
+    ToolApprovalDeniedError,
+    ToolApprovalRequiredError,
     ToolExecutionError,
     ToolNotFoundError,
+    ToolPermissionDeniedError,
     ToolValidationError,
 )
 from scooper.models.base import Message, ModelProvider, ModelRequest, ModelResponse, ToolCall
@@ -276,6 +279,16 @@ class AgentExecutor:
                 error=str(e),
             )
 
+        except (ToolPermissionDeniedError, ToolApprovalRequiredError, ToolApprovalDeniedError) as e:
+            logger.error(f"Tool permission or approval failure stopped execution: {e}")
+            return ExecutionResult(
+                success=False,
+                iterations=iteration_count,
+                stop_reason="tool_permission_denied",
+                tool_calls_made=tool_calls_made,
+                error=str(e),
+            )
+
         except Exception as e:
             logger.error(f"Execution failed: {e}")
             return ExecutionResult(
@@ -360,6 +373,27 @@ class AgentExecutor:
 
         except ExecutionLimitExceededError:
             # Re-raise limit errors to stop execution
+            raise
+
+        except ToolPermissionDeniedError as e:
+            # Re-raise permission errors so callers can distinguish them from
+            # ordinary tool failures.  The model must not be told that retrying
+            # with a different name or arguments would succeed.
+            logger.warning(f"Tool '{tool_call.name}' denied by permission policy: {e}")
+            raise
+
+        except ToolApprovalRequiredError as e:
+            # Re-raise: a missing approval handler is a configuration error,
+            # not a transient tool failure.
+            logger.error(
+                f"Tool '{tool_call.name}' requires approval but no handler configured: {e}"
+            )
+            raise
+
+        except ToolApprovalDeniedError as e:
+            # Re-raise: an explicit approval denial must stop execution rather
+            # than being fed back to the model as a retryable error.
+            logger.warning(f"Tool '{tool_call.name}' approval denied: {e}")
             raise
 
         except Exception as e:
