@@ -1,20 +1,23 @@
 """Session-aware agent execution with resumable conversations.
 
-This module extends the base AgentExecutor with session persistence capabilities,
+This module extends AgentExecutor with session persistence capabilities,
 enabling conversations to be saved, loaded, and resumed across program runs.
+
+The execution loop itself lives entirely in AgentExecutor._run_loop().
+PersistentAgentExecutor only adds:
+
+1. Session creation / resumption.
+2. Message persistence via _on_new_message().
+3. Execution-result persistence.
+4. Session-aware tracer construction (passes session_id for correlation).
 """
 
 import logging
 
 from scooper.config import ScooperConfig
-from scooper.exceptions import (
-    ExecutionLimitExceededError,
-    SessionError,
-    ToolApprovalDeniedError,
-    ToolApprovalRequiredError,
-    ToolPermissionDeniedError,
-)
+from scooper.exceptions import SessionError
 from scooper.models.base import Message, ModelProvider
+from scooper.observability.tracer import ExecutionTracer
 from scooper.persistence.session_store import Session, SessionStore
 from scooper.runtime.agent import Agent
 from scooper.runtime.executor import AgentExecutor, ExecutionResult
@@ -27,11 +30,12 @@ class PersistentAgentExecutor(AgentExecutor):
     """Agent executor with session persistence and resumable conversations.
 
     This executor extends AgentExecutor to automatically persist conversation
-    history and execution results to a SessionStore. It supports:
+    history and execution results to a SessionStore.  It supports:
     - Creating new persisted sessions
     - Resuming from existing session history
     - Automatic message and execution persistence
     - Optional persistence (can be disabled)
+    - Full observability via the shared execution tracer
 
     The executor maintains backward compatibility: it can be used without
     a session_store, in which case it behaves exactly like AgentExecutor.
@@ -45,6 +49,7 @@ class PersistentAgentExecutor(AgentExecutor):
         model_provider: Model provider for generating responses
         tool_registry: Optional tool registry for tool execution
         session_store: Optional session store for persistence
+        tracer: Optional execution tracer for structured observability
     """
 
     def __init__(
@@ -53,6 +58,7 @@ class PersistentAgentExecutor(AgentExecutor):
         model_provider: ModelProvider,
         tool_registry: ToolRegistry | None = None,
         session_store: SessionStore | None = None,
+        tracer: ExecutionTracer | None = None,
     ):
         """Initialize the persistent executor.
 
@@ -63,9 +69,11 @@ class PersistentAgentExecutor(AgentExecutor):
                 **SECURITY**: Use SafeToolRegistry for production to enforce
                 permission policies and limits.
             session_store: Optional session store for persistence
+            tracer: Optional ExecutionTracer for structured observability.
         """
-        super().__init__(config, model_provider, tool_registry)
+        super().__init__(config, model_provider, tool_registry, tracer)
         self.session_store = session_store
+        self._active_session_id: str | None = None
 
     async def execute_with_session(
         self,
@@ -95,24 +103,18 @@ class PersistentAgentExecutor(AgentExecutor):
         if not self.session_store:
             raise SessionError("SessionStore is required for execute_with_session")
 
-        # Handle session creation or retrieval
         if resume:
-            # Load existing session
             session = await self.session_store.get_session(session_id)
             logger.info(f"Resuming session {session_id} for agent '{agent.name}'")
 
-            # Verify agent name matches
             if session.agent_name != agent.name:
                 logger.warning(
                     f"Session agent '{session.agent_name}' != current agent '{agent.name}'"
                 )
 
-            # Load conversation history
             conversation_history = await self.session_store.load_messages(session_id)
             logger.info(f"Loaded {len(conversation_history)} messages from session")
-
         else:
-            # Create new session
             session = await self.session_store.create_session(
                 session_id=session_id,
                 agent_name=agent.name,
@@ -121,230 +123,42 @@ class PersistentAgentExecutor(AgentExecutor):
             logger.info(f"Created new session {session_id} for agent '{agent.name}'")
             conversation_history = []
 
-        # Execute agent with conversation history
-        result = await self._execute_with_history(
-            agent=agent,
-            task=task,
-            session_id=session_id,
-            conversation_history=conversation_history,
-        )
+        # Set the active session so _on_new_message can persist messages
+        self._active_session_id = session_id
 
-        # Persist execution result
+        # Build a session-aware tracer (carries session_id in every event)
+        tracer = self._make_tracer(agent.name, session_id=session_id)
+
+        try:
+            result = await self._run_loop(
+                agent=agent,
+                task=task,
+                tracer=tracer,
+                conversation_history=conversation_history,
+                session_id=session_id,
+            )
+        finally:
+            self._active_session_id = None
+
         await self.session_store.save_execution(session_id, result)
         logger.debug(f"Saved execution result to session {session_id}")
 
         return result, session
 
-    async def _execute_with_history(
-        self,
-        agent: Agent,
-        task: str,
-        session_id: str,
-        conversation_history: list[Message],
-    ) -> ExecutionResult:
-        """Execute agent with existing conversation history.
+    async def _on_new_message(self, session_id: str | None, message: Message) -> None:
+        """Persist a new message to the session store.
 
-        This is a modified version of AgentExecutor.execute() that:
-        1. Starts with provided conversation history
-        2. Adds the new user task
-        3. Persists all new messages as they're created
-        4. Returns the execution result
-
-        Args:
-            agent: The agent to execute
-            task: The new task/prompt
-            session_id: Session ID for persistence
-            conversation_history: Existing conversation history
-
-        Returns:
-            ExecutionResult with the execution outcome
-        """
-        logger.info(f"Starting execution for agent '{agent.name}' on task: {task}")
-
-        # Determine max iterations
-        max_iterations = agent.config.max_iterations or self.config.max_iterations
-
-        # Track execution state
-        iteration_count = 0
-        tool_calls_made = 0
-
-        # Start with existing conversation history
-        conversation = list(conversation_history)  # Copy to avoid mutation
-        messages_before = len(conversation)
-
-        try:
-            # Check provider health
-            is_healthy = await self.model_provider.health_check()
-            if not is_healthy:
-                logger.error("Model provider health check failed")
-                return ExecutionResult(
-                    success=False,
-                    iterations=0,
-                    stop_reason="provider_unhealthy",
-                    error="Model provider is not available",
-                )
-
-            # Add new user message
-            # If this is the first message, include system prompt
-            if len(conversation) == 0:
-                user_message = Message(
-                    role="user", content=f"{agent.system_prompt}\n\nTask: {task}"
-                )
-            else:
-                # For resumed conversations, just add the task
-                user_message = Message(role="user", content=task)
-
-            conversation.append(user_message)
-            await self._save_message_if_new(session_id, user_message)
-
-            # Main execution loop (same as base executor)
-            for iteration in range(max_iterations):
-                iteration_count = iteration + 1
-                logger.debug(f"Iteration {iteration_count}/{max_iterations}")
-
-                # Generate model response
-                from scooper.models.base import ModelRequest
-
-                request = ModelRequest(
-                    messages=conversation,
-                    max_tokens=1024,
-                    temperature=0.7,
-                )
-
-                response = await self.model_provider.generate(request)
-
-                # Handle text response (final answer)
-                if response.response_type == "text":
-                    # Add assistant response to conversation
-                    assistant_message = Message(
-                        role="assistant",
-                        content=response.content,
-                    )
-                    conversation.append(assistant_message)
-                    await self._save_message_if_new(session_id, assistant_message)
-
-                    logger.info(
-                        f"Execution completed successfully in {iteration_count} iteration(s), "
-                        f"{tool_calls_made} tool call(s)"
-                    )
-
-                    return ExecutionResult(
-                        success=True,
-                        final_output=response.content,
-                        iterations=iteration_count,
-                        stop_reason="completed",
-                        tool_calls_made=tool_calls_made,
-                        metadata={
-                            "agent_name": agent.name,
-                            "finish_reason": response.finish_reason,
-                            "token_count": response.token_count,
-                            "resumed": messages_before > 0,
-                        },
-                    )
-
-                # Handle tool calls
-                elif response.response_type == "tool_calls" and response.tool_calls:
-                    if not self.tool_registry:
-                        error_msg = "Model requested tool calls but no tool registry is configured"
-                        logger.error(error_msg)
-                        return ExecutionResult(
-                            success=False,
-                            iterations=iteration_count,
-                            stop_reason="no_tool_registry",
-                            tool_calls_made=tool_calls_made,
-                            error=error_msg,
-                        )
-
-                    # Add assistant message with tool calls
-                    assistant_message = Message(
-                        role="assistant",
-                        content=response.content,
-                        tool_calls=response.tool_calls,
-                    )
-                    conversation.append(assistant_message)
-                    await self._save_message_if_new(session_id, assistant_message)
-
-                    # Execute each requested tool
-                    for tool_call in response.tool_calls:
-                        tool_calls_made += 1
-                        tool_result_message = await self._execute_tool_call(tool_call)
-                        conversation.append(tool_result_message)
-                        await self._save_message_if_new(session_id, tool_result_message)
-
-                    # Continue to next iteration
-                    continue
-
-                else:
-                    # Unexpected response format
-                    error_msg = f"Unexpected model response format: {response.response_type}"
-                    logger.error(error_msg)
-                    return ExecutionResult(
-                        success=False,
-                        iterations=iteration_count,
-                        stop_reason="invalid_response",
-                        tool_calls_made=tool_calls_made,
-                        error=error_msg,
-                    )
-
-            # Exceeded max iterations
-            from scooper.exceptions import RuntimeMaxIterationsError
-
-            logger.error(f"Max iterations ({max_iterations}) exceeded")
-            raise RuntimeMaxIterationsError(
-                f"Execution exceeded maximum iterations ({max_iterations})"
-            )
-
-        except RuntimeMaxIterationsError:
-            return ExecutionResult(
-                success=False,
-                iterations=iteration_count,
-                stop_reason="max_iterations",
-                tool_calls_made=tool_calls_made,
-                error=f"Maximum iterations ({max_iterations}) exceeded",
-            )
-
-        except ExecutionLimitExceededError as e:
-            logger.error(f"Execution limit exceeded: {e}")
-            return ExecutionResult(
-                success=False,
-                iterations=iteration_count,
-                stop_reason="tool_limit_exceeded",
-                tool_calls_made=tool_calls_made,
-                error=str(e),
-            )
-
-        except (ToolPermissionDeniedError, ToolApprovalRequiredError, ToolApprovalDeniedError) as e:
-            logger.error(f"Tool permission or approval failure stopped execution: {e}")
-            return ExecutionResult(
-                success=False,
-                iterations=iteration_count,
-                stop_reason="tool_permission_denied",
-                tool_calls_made=tool_calls_made,
-                error=str(e),
-            )
-
-        except Exception as e:
-            logger.error(f"Execution failed: {e}")
-            return ExecutionResult(
-                success=False,
-                iterations=iteration_count,
-                stop_reason="error",
-                tool_calls_made=tool_calls_made,
-                error=str(e),
-            )
-
-    async def _save_message_if_new(self, session_id: str, message: Message) -> None:
-        """Save a message to the session.
+        Called by the shared _run_loop for every new message added to the
+        conversation.  Persistence failures are logged but do not stop execution.
 
         Args:
             session_id: Session identifier
-            message: Message to save
+            message: The new message to persist
         """
-        if not self.session_store:
+        if not self.session_store or session_id is None:
             return
 
         try:
             await self.session_store.save_message(session_id, message)
         except Exception as e:
-            # Log but don't fail execution on persistence errors
             logger.warning(f"Failed to persist message: {e}")

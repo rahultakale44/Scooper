@@ -5,6 +5,7 @@ managing the interaction between agents, models, and tools.
 """
 
 import logging
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -21,6 +22,7 @@ from scooper.exceptions import (
     ToolValidationError,
 )
 from scooper.models.base import Message, ModelProvider, ModelRequest, ModelResponse, ToolCall
+from scooper.observability.tracer import ExecutionTracer, null_tracer
 from scooper.runtime.agent import Agent
 from scooper.tools.base import ToolInput
 from scooper.tools.registry import ToolRegistry
@@ -37,6 +39,7 @@ class ExecutionResult(BaseModel):
         iterations: Number of iterations executed
         stop_reason: Why execution stopped (completed, max_iterations, error)
         tool_calls_made: Number of tool calls executed during the run
+        execution_id: Unique identifier for this execution (from the tracer)
         error: Error message if execution failed
         metadata: Additional execution metadata
     """
@@ -63,6 +66,11 @@ class ExecutionResult(BaseModel):
         description="Number of tool calls executed during the run",
     )
 
+    execution_id: str | None = Field(
+        default=None,
+        description="Unique identifier for this execution (correlates audit events)",
+    )
+
     error: str | None = Field(
         default=None,
         description="Error message if execution failed",
@@ -82,12 +90,13 @@ class AgentExecutor:
     """Executes agents with configured model providers and tools.
 
     The executor manages the multi-step execution lifecycle, coordinating
-    between the agent, model provider, and tool registry. It enforces iteration
-    limits and handles tool execution with proper error handling.
+    between the agent, model provider, and tool registry.  It enforces
+    iteration limits, handles tool execution with proper error handling,
+    and emits structured observability events via an optional ``ExecutionTracer``.
 
     **SECURITY WARNING**: This executor accepts ANY ToolRegistry instance,
     including the basic ToolRegistry which provides NO permission enforcement,
-    approval workflows, or execution limits. For production use with untrusted
+    approval workflows, or execution limits.  For production use with untrusted
     models or sensitive tools:
 
     1. Use SafeToolRegistry instead of ToolRegistry
@@ -102,6 +111,7 @@ class AgentExecutor:
         config: Global Scooper configuration
         model_provider: Model provider for generating responses
         tool_registry: Optional tool registry for tool execution
+        tracer: Optional execution tracer for structured observability events
     """
 
     def __init__(
@@ -109,6 +119,7 @@ class AgentExecutor:
         config: ScooperConfig,
         model_provider: ModelProvider,
         tool_registry: ToolRegistry | None = None,
+        tracer: ExecutionTracer | None = None,
     ):
         """Initialize the executor.
 
@@ -119,16 +130,39 @@ class AgentExecutor:
                 **SECURITY**: Use SafeToolRegistry for production to enforce
                 permission policies, approval workflows, and execution limits.
                 A regular ToolRegistry provides NO safety controls.
+            tracer: Optional ExecutionTracer for structured observability.
+                When None, a null tracer (no-op) is used automatically.
+                Pass an ExecutionTracer with one or more EventSinks to receive
+                structured events about executions, model calls, tool calls,
+                and permission decisions.
         """
         self.config = config
         self.model_provider = model_provider
         self.tool_registry = tool_registry
+        self._tracer_factory = tracer  # may be None — see _make_tracer()
 
         # Configure logging
         logging.basicConfig(
             level=getattr(logging, config.log_level),
             format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         )
+
+    def _make_tracer(self, agent_name: str, session_id: str | None = None) -> ExecutionTracer:
+        """Return a fresh tracer for a new execution.
+
+        When a tracer was supplied at construction time, a new tracer is
+        created with the same sinks and the given agent_name/session_id so
+        that every execution gets a distinct execution_id.
+
+        When no tracer was supplied, a null tracer (no sinks) is returned.
+        """
+        if self._tracer_factory is not None:
+            return ExecutionTracer(
+                agent_name=agent_name,
+                session_id=session_id,
+                sinks=list(self._tracer_factory._sinks),
+            )
+        return null_tracer(agent_name=agent_name, session_id=session_id)
 
     async def execute(self, agent: Agent, task: str) -> ExecutionResult:
         """Execute an agent on a given task with multi-step tool integration.
@@ -146,185 +180,360 @@ class AgentExecutor:
 
         Returns:
             ExecutionResult with the execution outcome
+        """
+        tracer = self._make_tracer(agent.name)
+        return await self._run_loop(
+            agent=agent,
+            task=task,
+            tracer=tracer,
+            conversation_history=[],
+            session_id=None,
+        )
 
-        Raises:
-            RuntimeMaxIterationsError: If max iterations exceeded
+    async def _run_loop(
+        self,
+        agent: Agent,
+        task: str,
+        tracer: ExecutionTracer,
+        conversation_history: list[Message],
+        session_id: str | None,
+    ) -> ExecutionResult:
+        """Core execution loop shared by all executor subclasses.
+
+        Args:
+            agent: The agent to execute
+            task: The task or prompt for the agent
+            tracer: Per-execution tracer (carries execution_id, session_id)
+            conversation_history: Pre-existing messages for resumed sessions
+            session_id: Persistent session identifier (None for stateless runs)
+
+        Returns:
+            ExecutionResult with the execution outcome
         """
         logger.info(f"Starting execution for agent '{agent.name}' on task: {task}")
 
-        # Determine max iterations
         max_iterations = agent.config.max_iterations or self.config.max_iterations
+        resumed = len(conversation_history) > 0
 
-        # Track execution state
+        # Emit execution.started
+        await tracer.emit(
+            tracer.make_execution_started(max_iterations=max_iterations, resumed=resumed)
+        )
+
         iteration_count = 0
         tool_calls_made = 0
-        conversation: list[Message] = []
+
+        conversation: list[Message] = list(conversation_history)
 
         try:
-            # Check provider health
+            # Health check
             is_healthy = await self.model_provider.health_check()
             if not is_healthy:
                 logger.error("Model provider health check failed")
-                return ExecutionResult(
+                result = ExecutionResult(
                     success=False,
                     iterations=0,
                     stop_reason="provider_unhealthy",
+                    execution_id=tracer.execution_id,
                     error="Model provider is not available",
                 )
+                await tracer.emit(
+                    tracer.make_execution_failed(
+                        stop_reason="provider_unhealthy",
+                        iterations=0,
+                        tool_calls_made=0,
+                    )
+                )
+                return result
 
-            # Initialize conversation with system prompt and user task
-            conversation.append(
-                Message(role="user", content=f"{agent.system_prompt}\n\nTask: {task}")
-            )
+            # Build first user message
+            if len(conversation) == 0:
+                user_msg = Message(role="user", content=f"{agent.system_prompt}\n\nTask: {task}")
+            else:
+                user_msg = Message(role="user", content=task)
+            conversation.append(user_msg)
 
-            # Main execution loop
+            # Persist the first message if subclass needs it
+            await self._on_new_message(session_id, user_msg)
+
+            # Main loop
             for iteration in range(max_iterations):
                 iteration_count = iteration + 1
                 logger.debug(f"Iteration {iteration_count}/{max_iterations}")
 
-                # Generate model response
                 request = ModelRequest(
                     messages=conversation,
                     max_tokens=1024,
                     temperature=0.7,
                 )
 
-                response: ModelResponse = await self.model_provider.generate(request)
+                await tracer.emit_safe(
+                    tracer.make_model_request_started(
+                        iteration=iteration_count,
+                        messages_in_context=len(conversation),
+                    )
+                )
 
-                # Handle text response (final answer)
+                model_start = time.monotonic()
+                response: ModelResponse = await self.model_provider.generate(request)
+                model_elapsed_ms = (time.monotonic() - model_start) * 1000.0
+
+                tool_call_count = len(response.tool_calls) if response.tool_calls else 0
+
+                await tracer.emit_safe(
+                    tracer.make_model_request_completed(
+                        iteration=iteration_count,
+                        response_type=response.response_type,
+                        finish_reason=response.finish_reason,
+                        token_count=response.token_count,
+                        duration_ms=model_elapsed_ms,
+                        tool_call_count=tool_call_count,
+                    )
+                )
+
                 if response.response_type == "text":
                     logger.info(
                         f"Execution completed successfully in {iteration_count} iteration(s), "
                         f"{tool_calls_made} tool call(s)"
                     )
 
-                    return ExecutionResult(
+                    # Persist assistant message if subclass needs it
+                    assistant_msg = Message(role="assistant", content=response.content)
+                    conversation.append(assistant_msg)
+                    await self._on_new_message(session_id, assistant_msg)
+
+                    result = ExecutionResult(
                         success=True,
                         final_output=response.content,
                         iterations=iteration_count,
                         stop_reason="completed",
                         tool_calls_made=tool_calls_made,
+                        execution_id=tracer.execution_id,
                         metadata={
                             "agent_name": agent.name,
                             "finish_reason": response.finish_reason,
                             "token_count": response.token_count,
+                            "resumed": resumed,
                         },
                     )
+                    await tracer.emit(
+                        tracer.make_execution_completed(
+                            iterations=iteration_count,
+                            tool_calls_made=tool_calls_made,
+                            token_count=response.token_count,
+                        )
+                    )
+                    return result
 
-                # Handle tool calls
                 elif response.response_type == "tool_calls" and response.tool_calls:
                     if not self.tool_registry:
                         error_msg = "Model requested tool calls but no tool registry is configured"
                         logger.error(error_msg)
-                        return ExecutionResult(
+                        result = ExecutionResult(
                             success=False,
                             iterations=iteration_count,
                             stop_reason="no_tool_registry",
                             tool_calls_made=tool_calls_made,
+                            execution_id=tracer.execution_id,
                             error=error_msg,
                         )
-
-                    # Add assistant message with tool calls to conversation
-                    conversation.append(
-                        Message(
-                            role="assistant",
-                            content=response.content,
-                            tool_calls=response.tool_calls,
+                        await tracer.emit(
+                            tracer.make_execution_failed(
+                                stop_reason="no_tool_registry",
+                                iterations=iteration_count,
+                                tool_calls_made=tool_calls_made,
+                            )
                         )
+                        return result
+
+                    assistant_msg = Message(
+                        role="assistant",
+                        content=response.content,
+                        tool_calls=response.tool_calls,
                     )
+                    conversation.append(assistant_msg)
+                    await self._on_new_message(session_id, assistant_msg)
 
-                    # Execute each requested tool
                     for tool_call in response.tool_calls:
-                        tool_calls_made += 1
-                        tool_result_message = await self._execute_tool_call(tool_call)
-                        conversation.append(tool_result_message)
+                        # Emit tool.call.requested (before any enforcement)
+                        await tracer.emit_safe(
+                            tracer.make_tool_call_requested(
+                                tool_call_id=tool_call.id,
+                                tool_name=tool_call.name,
+                                argument_keys=sorted(tool_call.arguments.keys()),
+                            )
+                        )
 
-                    # Continue to next iteration to process tool results
+                        tool_calls_made += 1
+                        tool_msg = await self._execute_tool_call(tool_call, tracer, tool_calls_made)
+                        conversation.append(tool_msg)
+                        await self._on_new_message(session_id, tool_msg)
+
                     continue
 
                 else:
-                    # Unexpected response format
                     error_msg = f"Unexpected model response format: {response.response_type}"
                     logger.error(error_msg)
-                    return ExecutionResult(
+                    result = ExecutionResult(
                         success=False,
                         iterations=iteration_count,
                         stop_reason="invalid_response",
                         tool_calls_made=tool_calls_made,
+                        execution_id=tracer.execution_id,
                         error=error_msg,
                     )
+                    await tracer.emit(
+                        tracer.make_execution_failed(
+                            stop_reason="invalid_response",
+                            iterations=iteration_count,
+                            tool_calls_made=tool_calls_made,
+                        )
+                    )
+                    return result
 
-            # Exceeded max iterations
             logger.error(f"Max iterations ({max_iterations}) exceeded")
             raise RuntimeMaxIterationsError(
                 f"Execution exceeded maximum iterations ({max_iterations})"
             )
 
         except RuntimeMaxIterationsError:
-            return ExecutionResult(
+            result = ExecutionResult(
                 success=False,
                 iterations=iteration_count,
                 stop_reason="max_iterations",
                 tool_calls_made=tool_calls_made,
+                execution_id=tracer.execution_id,
                 error=f"Maximum iterations ({max_iterations}) exceeded",
             )
+            await tracer.emit(
+                tracer.make_execution_failed(
+                    stop_reason="max_iterations",
+                    iterations=iteration_count,
+                    tool_calls_made=tool_calls_made,
+                )
+            )
+            return result
 
         except ExecutionLimitExceededError as e:
             logger.error(f"Execution limit exceeded: {e}")
-            return ExecutionResult(
+            result = ExecutionResult(
                 success=False,
                 iterations=iteration_count,
                 stop_reason="tool_limit_exceeded",
                 tool_calls_made=tool_calls_made,
+                execution_id=tracer.execution_id,
                 error=str(e),
             )
+            await tracer.emit(
+                tracer.make_execution_failed(
+                    stop_reason="tool_limit_exceeded",
+                    iterations=iteration_count,
+                    tool_calls_made=tool_calls_made,
+                    error=e,
+                )
+            )
+            return result
 
         except (ToolPermissionDeniedError, ToolApprovalRequiredError, ToolApprovalDeniedError) as e:
             logger.error(f"Tool permission or approval failure stopped execution: {e}")
-            return ExecutionResult(
+            result = ExecutionResult(
                 success=False,
                 iterations=iteration_count,
                 stop_reason="tool_permission_denied",
                 tool_calls_made=tool_calls_made,
+                execution_id=tracer.execution_id,
                 error=str(e),
             )
+            await tracer.emit(
+                tracer.make_execution_failed(
+                    stop_reason="tool_permission_denied",
+                    iterations=iteration_count,
+                    tool_calls_made=tool_calls_made,
+                    error=e,
+                )
+            )
+            return result
 
         except Exception as e:
             logger.error(f"Execution failed: {e}")
-            return ExecutionResult(
+            result = ExecutionResult(
                 success=False,
                 iterations=iteration_count,
                 stop_reason="error",
                 tool_calls_made=tool_calls_made,
+                execution_id=tracer.execution_id,
                 error=str(e),
             )
+            await tracer.emit(
+                tracer.make_execution_failed(
+                    stop_reason="error",
+                    iterations=iteration_count,
+                    tool_calls_made=tool_calls_made,
+                    error=e,
+                )
+            )
+            return result
 
-    async def _execute_tool_call(self, tool_call: ToolCall) -> Message:
-        """Execute a single tool call and return the result as a message.
+    async def _on_new_message(self, session_id: str | None, message: Message) -> None:
+        """Hook for subclasses to persist new messages.
 
-        This method handles tool lookup, validation, execution, and error handling,
-        returning a structured tool message for the conversation history.
+        The base implementation is a no-op.  PersistentAgentExecutor overrides
+        this to save messages to the SessionStore.
+
+        Args:
+            session_id: Session identifier (None in stateless executions)
+            message: The new message to persist
+        """
+
+    async def _execute_tool_call(
+        self,
+        tool_call: ToolCall,
+        tracer: ExecutionTracer,
+        call_number: int,
+    ) -> Message:
+        """Execute a single tool call and return the result as a conversation message.
+
+        Permission/approval errors are re-raised so the outer loop can emit
+        the ``execution.failed`` event and stop cleanly.
 
         Args:
             tool_call: The tool call to execute
+            tracer: Current execution tracer for event emission
+            call_number: 1-based sequence number within this execution
 
         Returns:
             Message containing the tool execution result
         """
         logger.debug(f"Executing tool call: {tool_call.name} (id={tool_call.id})")
-
-        # Type guard: this method should only be called when registry is not None
         assert self.tool_registry is not None, "Tool registry must not be None"
 
+        tool_start = time.monotonic()
+
+        # Inject execution context into SafeToolRegistry so it can emit
+        # permission/approval events with the correct correlation IDs.
+        from scooper.tools.safe_registry import SafeToolRegistry as _SafeReg
+
+        _is_safe = isinstance(self.tool_registry, _SafeReg)
+        if _is_safe:
+            self.tool_registry.set_execution_context(tracer, tool_call.id)  # type: ignore[attr-defined]
+
         try:
-            # Convert arguments dict to ToolInput
             tool_input = ToolInput(**tool_call.arguments)
 
-            # Execute tool via registry
+            await tracer.emit_safe(
+                tracer.make_tool_call_started(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    call_number=call_number,
+                )
+            )
+
             result = await self.tool_registry.execute(
                 tool_name=tool_call.name,
                 tool_input=tool_input,
             )
+
+            elapsed = (time.monotonic() - tool_start) * 1000.0
 
             if result.success:
                 logger.debug(f"Tool {tool_call.name} succeeded: {str(result.output)[:100]}")
@@ -337,6 +546,16 @@ class AgentExecutor:
                 logger.warning(f"Tool {tool_call.name} failed: {result.error}")
                 content = f"Tool execution failed: {result.error}"
 
+            await tracer.emit_safe(
+                tracer.make_tool_call_completed(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    call_number=call_number,
+                    success=result.success,
+                    duration_ms=elapsed,
+                )
+            )
+
             return Message(
                 role="tool",
                 content=content,
@@ -345,7 +564,17 @@ class AgentExecutor:
             )
 
         except ToolNotFoundError as e:
+            elapsed = (time.monotonic() - tool_start) * 1000.0
             logger.error(f"Tool not found: {tool_call.name}")
+            await tracer.emit_safe(
+                tracer.make_tool_call_failed(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    call_number=call_number,
+                    error=e,
+                    duration_ms=elapsed,
+                )
+            )
             return Message(
                 role="tool",
                 content=f"Error: Tool '{tool_call.name}' not found. {str(e)}",
@@ -354,7 +583,17 @@ class AgentExecutor:
             )
 
         except ToolValidationError as e:
+            elapsed = (time.monotonic() - tool_start) * 1000.0
             logger.error(f"Tool validation failed for {tool_call.name}: {e}")
+            await tracer.emit_safe(
+                tracer.make_tool_call_failed(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    call_number=call_number,
+                    error=e,
+                    duration_ms=elapsed,
+                )
+            )
             return Message(
                 role="tool",
                 content=f"Error: Invalid arguments for tool '{tool_call.name}'. {str(e)}",
@@ -363,7 +602,17 @@ class AgentExecutor:
             )
 
         except ToolExecutionError as e:
+            elapsed = (time.monotonic() - tool_start) * 1000.0
             logger.error(f"Tool execution failed for {tool_call.name}: {e}")
+            await tracer.emit_safe(
+                tracer.make_tool_call_failed(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    call_number=call_number,
+                    error=e,
+                    duration_ms=elapsed,
+                )
+            )
             return Message(
                 role="tool",
                 content=f"Error: Tool execution failed. {str(e)}",
@@ -372,35 +621,43 @@ class AgentExecutor:
             )
 
         except ExecutionLimitExceededError:
-            # Re-raise limit errors to stop execution
+            # Re-raise: stops the entire execution loop
             raise
 
         except ToolPermissionDeniedError as e:
-            # Re-raise permission errors so callers can distinguish them from
-            # ordinary tool failures.  The model must not be told that retrying
-            # with a different name or arguments would succeed.
             logger.warning(f"Tool '{tool_call.name}' denied by permission policy: {e}")
             raise
 
         except ToolApprovalRequiredError as e:
-            # Re-raise: a missing approval handler is a configuration error,
-            # not a transient tool failure.
             logger.error(
                 f"Tool '{tool_call.name}' requires approval but no handler configured: {e}"
             )
             raise
 
         except ToolApprovalDeniedError as e:
-            # Re-raise: an explicit approval denial must stop execution rather
-            # than being fed back to the model as a retryable error.
             logger.warning(f"Tool '{tool_call.name}' approval denied: {e}")
             raise
 
         except Exception as e:
+            elapsed = (time.monotonic() - tool_start) * 1000.0
             logger.error(f"Unexpected error executing tool {tool_call.name}: {e}")
+            await tracer.emit_safe(
+                tracer.make_tool_call_failed(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    call_number=call_number,
+                    error=e,
+                    duration_ms=elapsed,
+                )
+            )
             return Message(
                 role="tool",
                 content=f"Error: Unexpected error during tool execution. {str(e)}",
                 tool_call_id=tool_call.id,
                 name=tool_call.name,
             )
+
+        finally:
+            # Always clear execution context from SafeToolRegistry
+            if _is_safe:
+                self.tool_registry.clear_execution_context()  # type: ignore[attr-defined]
