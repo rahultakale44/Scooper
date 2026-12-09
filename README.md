@@ -35,6 +35,7 @@ Scooper is currently in Phase 2 of development, implementing multi-step agent ex
 - **SQLite session persistence** with conversation history and execution records
 - **Resumable agent sessions** with full conversation context across restarts
 - **Tool safety and permissions** with allowlist/denylist, approval workflows, and execution limits
+- **Structured observability** with typed events, execution IDs, permission audit trail, and custom event sinks
 - Deterministic unit testing infrastructure
 
 ### Planned 🎯
@@ -88,6 +89,7 @@ Scooper implements multi-step agent execution with tool integration and supports
 - **Persistent Sessions**: [`examples/persistent_session.py`](examples/persistent_session.py) - SQLite session persistence
 - **Resumable Sessions**: [`examples/resumable_sessions.py`](examples/resumable_sessions.py) - Complete resumable conversation workflow
 - **Safe Tool Execution**: [`examples/safe_tool_execution.py`](examples/safe_tool_execution.py) - Permission policies, approval workflows, and execution limits
+- **Observability**: [`examples/observability.py`](examples/observability.py) - Structured events, execution IDs, and audit logging
 
 ### Ollama Agent Example
 
@@ -528,6 +530,133 @@ See [`examples/safe_tool_execution.py`](examples/safe_tool_execution.py) for a w
 - Combined policies
 - Error handling
 - Integration with executors
+
+## Observability & Audit Logging
+
+Scooper emits **structured execution events** throughout every agent run. Events let you answer questions like:
+
+- When did an execution start and finish?
+- Which tools were called, and how long did each take?
+- Were permission checks granted or denied?
+- Was human approval requested, granted, or denied?
+- Why did execution stop — success, limit reached, or permission failure?
+
+### Event Model
+
+Every event is a frozen Pydantic model with a consistent set of correlation fields:
+
+| Field | Description |
+|---|---|
+| `event_id` | Unique identifier for this event |
+| `event_type` | Dot-separated type string (e.g. `tool.permission.denied`) |
+| `execution_id` | Unique ID for the execution — shared by all events from one run |
+| `session_id` | Persistent session ID when using `PersistentAgentExecutor` |
+| `agent_name` | Name of the executing agent |
+| `timestamp` | UTC ISO-8601 timestamp |
+
+#### Execution lifecycle events
+
+| Event type | When emitted |
+|---|---|
+| `execution.started` | Before the first model request |
+| `execution.completed` | On successful completion |
+| `execution.failed` | On any error or stop condition |
+| `model.request.started` | Before each model call |
+| `model.request.completed` | After each model call, with token count and latency |
+
+#### Tool events
+
+| Event type | When emitted |
+|---|---|
+| `tool.call.requested` | Model requests a tool — argument *keys* only, never values |
+| `tool.call.started` | After enforcement passes, before execution |
+| `tool.call.completed` | After successful execution, with latency |
+| `tool.call.failed` | On `ToolNotFoundError`, `ToolValidationError`, or `ToolExecutionError` |
+
+#### Security events
+
+| Event type | When emitted |
+|---|---|
+| `tool.permission.granted` | SafeToolRegistry allows the call |
+| `tool.permission.denied` | Denylist hit, not on allowlist, or limit exceeded |
+| `tool.approval.requested` | Approval callback invoked |
+| `tool.approval.granted` | Callback returned `True` |
+| `tool.approval.denied` | Callback returned `False` or raised |
+
+### Execution IDs and Correlation
+
+Every `executor.execute()` call creates a new `ExecutionTracer` with a fresh 16-character hex `execution_id`. All events within that call share the same ID, so you can filter a full trace with a single string.
+
+`PersistentAgentExecutor` also injects the `session_id` into every event, letting you correlate events across resumed sessions.
+
+Concurrent executions each get their own tracer — there is no shared mutable state between runs.
+
+### Quick Start
+
+```python
+from scooper.observability import ExecutionTracer, LoggingEventSink
+from scooper.runtime import AgentExecutor
+
+# Default sink: writes structured lines to Python's logging system
+tracer = ExecutionTracer(
+    agent_name="my-agent",
+    sinks=[LoggingEventSink()],
+)
+
+executor = AgentExecutor(config, provider, tool_registry=safe_registry, tracer=tracer)
+result = await executor.execute(agent, task)
+
+# Execution ID is on the result for downstream correlation
+print(result.execution_id)
+```
+
+### Custom Event Sinks
+
+An `EventSink` is any async callable that accepts a `ScooperEvent`:
+
+```python
+from scooper.observability import ScooperEvent
+
+class MyDatabaseSink:
+    async def __call__(self, event: ScooperEvent) -> None:
+        await db.insert("events", event.model_dump())
+
+tracer = ExecutionTracer(agent_name="agent", sinks=[MyDatabaseSink()])
+```
+
+You can register multiple sinks on one tracer — each receives every event independently.
+
+### Multiple Sinks and Failure Handling
+
+Sink errors are always caught and logged internally.  A broken sink **cannot**:
+
+- Stop agent execution
+- Suppress a security exception
+- Prevent a denied tool from remaining denied
+
+Execution is **guaranteed** to follow its security path regardless of sink health.
+
+### Security and Redaction Guarantees
+
+| Property | Guaranteed |
+|---|---|
+| Tool argument **values** never logged | ✅ `ToolCallRequestedEvent` carries only argument *keys* |
+| API keys never in events | ✅ No event type has a credential field |
+| Error summaries truncated to 200 chars | ✅ Prevents long stack traces from leaking content |
+| Permission-denied recorded before exception | ✅ Event is emitted inside `SafeToolRegistry` before raising |
+| Sink failure cannot allow a denied tool | ✅ Denial exception re-raised regardless of sink errors |
+| Session content not logged by default | ✅ Model prompts and responses are never included in events |
+
+**Opt-in detail mode**: none is provided by default. If you need argument values for debugging, log them inside your own `EventSink` and document that behaviour.
+
+### Examples
+
+```python
+# examples/observability.py — full working demonstration
+python examples/observability.py
+```
+
+Demonstrates successful execution, permission denial, approval workflow, and concurrent execution ID isolation.
 
 ## Session Persistence
 
