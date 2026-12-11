@@ -511,11 +511,13 @@ class AgentExecutor:
 
         # Inject execution context into SafeToolRegistry so it can emit
         # permission/approval events with the correct correlation IDs.
+        # Uses ContextVar — safe for concurrent Tasks sharing the same registry.
         from scooper.tools.safe_registry import SafeToolRegistry as _SafeReg
 
         _is_safe = isinstance(self.tool_registry, _SafeReg)
+        _ctx_tokens: tuple[object, object] | None = None
         if _is_safe:
-            self.tool_registry.set_execution_context(tracer, tool_call.id)  # type: ignore[attr-defined]
+            _ctx_tokens = self.tool_registry.set_execution_context(tracer, tool_call.id)  # type: ignore[attr-defined]
 
         try:
             tool_input = ToolInput(**tool_call.arguments)
@@ -658,6 +660,7 @@ class AgentExecutor:
             )
 
         finally:
-            # Always clear execution context from SafeToolRegistry
+            # Always clear execution context from SafeToolRegistry.
+            # Pass the reset tokens so nested/concurrent calls are handled correctly.
             if _is_safe:
-                self.tool_registry.clear_execution_context()  # type: ignore[attr-defined]
+                self.tool_registry.clear_execution_context(_ctx_tokens)  # type: ignore[attr-defined]

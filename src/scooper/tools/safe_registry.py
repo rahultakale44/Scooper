@@ -3,11 +3,30 @@
 This module provides a wrapper around ToolRegistry that enforces
 permission policies and approval workflows before tool execution,
 and emits structured observability events at each enforcement step.
+
+Concurrency model
+-----------------
+Execution context (tracer + tool_call_id) is stored in ``contextvars.ContextVar``
+objects rather than plain instance attributes.  Each asyncio Task runs inside
+its own ``Context`` copy, so ``ContextVar.set()`` inside Task A is invisible to
+Task B — even when both Tasks share the same ``SafeToolRegistry`` instance.
+
+This eliminates the race condition where two concurrent tasks could overwrite
+each other's tracer reference between the ``set_execution_context`` call and the
+first ``await`` inside ``execute()``.
+
+Thread safety
+-------------
+``ContextVar`` isolation is *per-asyncio-Task*, not per OS-thread.  If multiple
+OS threads share the same event loop (unusual but possible), they also share the
+same ``Context`` copy and the race reappears.  Scooper is designed for a single
+event loop per process; thread-based concurrency is not supported.
 """
 
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from scooper.exceptions import ExecutionLimitExceededError
@@ -23,6 +42,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Module-level ContextVars — one value per asyncio Task.
+# SafeToolRegistry reads these; AgentExecutor sets/clears them.
+_ctx_tracer: ContextVar[ExecutionTracer | None] = ContextVar("scooper_exec_tracer", default=None)
+_ctx_tool_call_id: ContextVar[str | None] = ContextVar("scooper_exec_tool_call_id", default=None)
+
 
 class SafeToolRegistry:
     """Tool registry with safety and permission enforcement.
@@ -36,12 +60,18 @@ class SafeToolRegistry:
     The model never has authority to grant itself permissions.
     All checks are enforced in Python before tool functions execute.
 
-    Observability
-    -------------
-    When a tracer and tool_call_id are set via ``set_execution_context()``,
-    this registry emits ``tool.permission.granted/denied`` and
-    ``tool.approval.*`` events.  These are set by AgentExecutor before each
-    call and cleared after, so the registry is stateless between calls.
+    Observability and concurrency
+    ------------------------------
+    Execution context (tracer, tool_call_id) is stored in module-level
+    ``ContextVar`` objects (``_ctx_tracer``, ``_ctx_tool_call_id``).  Each
+    asyncio Task has its own independent copy of these variables, so two
+    concurrent Tasks sharing the same ``SafeToolRegistry`` instance cannot
+    overwrite each other's context — even at ``await`` points inside
+    ``execute()``.
+
+    ``set_execution_context()`` sets the ContextVars for the *current* Task
+    and returns token objects so ``clear_execution_context()`` can restore
+    the previous values exactly (important for nested calls or re-entrance).
 
     **IMPORTANT**: The tool call counter (_tool_calls_made) persists across
     executions when reusing the same SafeToolRegistry instance.  Call
@@ -72,10 +102,6 @@ class SafeToolRegistry:
         self._session_id = session_id
         self._tool_calls_made = 0
 
-        # Execution context — set by AgentExecutor per call; None between calls
-        self._tracer: ExecutionTracer | None = None
-        self._current_tool_call_id: str | None = None
-
         logger.info(
             f"Initialized SafeToolRegistry: "
             f"policy={'configured' if policy else 'none'}, "
@@ -87,24 +113,43 @@ class SafeToolRegistry:
         self,
         tracer: ExecutionTracer | None,
         tool_call_id: str | None,
-    ) -> None:
-        """Set the per-call execution context for observability.
+    ) -> tuple[object, object]:
+        """Set per-call execution context for the current asyncio Task.
 
-        Called by AgentExecutor immediately before invoking execute() so that
-        permission/approval events carry the correct execution_id and
-        tool_call_id.  Cleared by AgentExecutor after the call returns.
+        Uses ContextVar so concurrent Tasks sharing this registry cannot
+        overwrite each other's context.  Returns the reset tokens so the
+        caller can restore previous values via ``clear_execution_context()``.
 
         Args:
             tracer: The active ExecutionTracer for this execution.
             tool_call_id: The model-assigned identifier for the current tool call.
-        """
-        self._tracer = tracer
-        self._current_tool_call_id = tool_call_id
 
-    def clear_execution_context(self) -> None:
-        """Clear per-call execution context."""
-        self._tracer = None
-        self._current_tool_call_id = None
+        Returns:
+            Tuple of (tracer_token, call_id_token) for restoration.
+        """
+        tracer_token = _ctx_tracer.set(tracer)
+        call_id_token = _ctx_tool_call_id.set(tool_call_id)
+        return tracer_token, call_id_token
+
+    def clear_execution_context(
+        self,
+        tokens: tuple[object, object] | None = None,
+    ) -> None:
+        """Restore execution context to its previous value.
+
+        Args:
+            tokens: The (tracer_token, call_id_token) returned by
+                    ``set_execution_context()``.  When provided, the ContextVar
+                    is reset to its exact previous value (safe for nested calls).
+                    When None, the ContextVar is reset to its default (None).
+        """
+        if tokens is not None:
+            tracer_token, call_id_token = tokens
+            _ctx_tracer.reset(tracer_token)  # type: ignore[arg-type]
+            _ctx_tool_call_id.reset(call_id_token)  # type: ignore[arg-type]
+        else:
+            _ctx_tracer.set(None)
+            _ctx_tool_call_id.set(None)
 
     async def execute(
         self,
@@ -138,8 +183,8 @@ class SafeToolRegistry:
             ToolValidationError: If input validation fails
             ToolExecutionError: If execution fails
         """
-        tracer = self._tracer
-        call_id = self._current_tool_call_id or "unknown"
+        tracer = _ctx_tracer.get()
+        call_id = _ctx_tool_call_id.get() or "unknown"
 
         # 1. Check execution limits
         if self._max_tool_calls is not None and self._tool_calls_made >= self._max_tool_calls:
