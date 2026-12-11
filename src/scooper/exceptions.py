@@ -117,3 +117,12 @@ class ExecutionLimitExceededError(RuntimeError):
     """Raised when an execution limit is exceeded."""
 
     pass
+
+
+class ModelProviderRetryExhaustedError(ModelProviderError):
+    """Raised when all retry attempts for a model provider call are exhausted.
+
+    Wraps the last underlying error so callers can inspect the root cause.
+    """
+
+    pass
