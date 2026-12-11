@@ -4,7 +4,9 @@ This module implements the core execution loop for agents,
 managing the interaction between agents, models, and tools.
 """
 
+import asyncio
 import logging
+import random
 import time
 from typing import Any
 
@@ -13,6 +15,9 @@ from pydantic import BaseModel, Field
 from scooper.config import ScooperConfig
 from scooper.exceptions import (
     ExecutionLimitExceededError,
+    ModelProviderConnectionError,
+    ModelProviderResponseError,
+    ModelProviderRetryExhaustedError,
     RuntimeMaxIterationsError,
     ToolApprovalDeniedError,
     ToolApprovalRequiredError,
@@ -28,6 +33,10 @@ from scooper.tools.base import ToolInput
 from scooper.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+# Exceptions that may indicate a transient model-provider problem and can be
+# retried safely (the request has not yet produced side effects).
+_RETRYABLE_PROVIDER_ERRORS = (ModelProviderConnectionError, ModelProviderResponseError)
 
 
 class ExecutionResult(BaseModel):
@@ -174,6 +183,13 @@ class AgentExecutor:
         4. Feed tool results back to the model
         5. Repeat until completion or max iterations
 
+        When ``config.execution_timeout_s > 0``, the entire run is wrapped in
+        ``asyncio.wait_for``.  On timeout, an ``execution.timed_out`` event is
+        emitted and ``ExecutionResult(stop_reason="timed_out")`` is returned.
+
+        ``asyncio.CancelledError`` propagates correctly: an
+        ``execution.cancelled`` event is emitted and the error re-raised.
+
         Args:
             agent: The agent to execute
             task: The task or prompt for the agent
@@ -182,13 +198,77 @@ class AgentExecutor:
             ExecutionResult with the execution outcome
         """
         tracer = self._make_tracer(agent.name)
-        return await self._run_loop(
-            agent=agent,
-            task=task,
-            tracer=tracer,
-            conversation_history=[],
-            session_id=None,
-        )
+        timeout = self.config.execution_timeout_s
+
+        if timeout > 0:
+            # Track iteration/tool state for the timeout event.  We use a
+            # mutable container so the inner coroutine can update it.
+            _state: dict[str, int] = {"iterations": 0, "tool_calls": 0}
+
+            async def _run_with_state_tracking() -> ExecutionResult:
+                result = await self._run_loop(
+                    agent=agent,
+                    task=task,
+                    tracer=tracer,
+                    conversation_history=[],
+                    session_id=None,
+                )
+                _state["iterations"] = result.iterations
+                _state["tool_calls"] = result.tool_calls_made
+                return result
+
+            try:
+                return await asyncio.wait_for(_run_with_state_tracking(), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.error(f"Execution timed out after {timeout}s for agent '{agent.name}'")
+                await tracer.emit(
+                    tracer.make_execution_timed_out(
+                        timeout_s=timeout,
+                        iterations=_state["iterations"],
+                        tool_calls_made=_state["tool_calls"],
+                    )
+                )
+                return ExecutionResult(
+                    success=False,
+                    iterations=_state["iterations"],
+                    stop_reason="timed_out",
+                    tool_calls_made=_state["tool_calls"],
+                    execution_id=tracer.execution_id,
+                    error=f"Execution timed out after {timeout}s",
+                )
+            except asyncio.CancelledError:
+                logger.warning(f"Execution cancelled for agent '{agent.name}'")
+                await tracer.emit(
+                    tracer.make_execution_cancelled(
+                        iterations=_state["iterations"],
+                        tool_calls_made=_state["tool_calls"],
+                    )
+                )
+                raise
+
+        # No timeout — run directly but still catch CancelledError for the event
+        iteration_ref: list[int] = [0]
+        tool_calls_ref: list[int] = [0]
+        try:
+            result = await self._run_loop(
+                agent=agent,
+                task=task,
+                tracer=tracer,
+                conversation_history=[],
+                session_id=None,
+            )
+            iteration_ref[0] = result.iterations
+            tool_calls_ref[0] = result.tool_calls_made
+            return result
+        except asyncio.CancelledError:
+            logger.warning(f"Execution cancelled for agent '{agent.name}'")
+            await tracer.emit(
+                tracer.make_execution_cancelled(
+                    iterations=iteration_ref[0],
+                    tool_calls_made=tool_calls_ref[0],
+                )
+            )
+            raise
 
     async def _run_loop(
         self,
@@ -274,21 +354,10 @@ class AgentExecutor:
                     )
                 )
 
-                model_start = time.monotonic()
-                response: ModelResponse = await self.model_provider.generate(request)
-                model_elapsed_ms = (time.monotonic() - model_start) * 1000.0
-
-                tool_call_count = len(response.tool_calls) if response.tool_calls else 0
-
-                await tracer.emit_safe(
-                    tracer.make_model_request_completed(
-                        iteration=iteration_count,
-                        response_type=response.response_type,
-                        finish_reason=response.finish_reason,
-                        token_count=response.token_count,
-                        duration_ms=model_elapsed_ms,
-                        tool_call_count=tool_call_count,
-                    )
+                # Use _generate_with_retry which handles retry policy internally
+                # and emits model.request.completed / model.request.failed events.
+                response: ModelResponse = await self._generate_with_retry(
+                    request, tracer, iteration_count
                 )
 
                 if response.response_type == "text":
@@ -454,6 +523,26 @@ class AgentExecutor:
             )
             return result
 
+        except ModelProviderRetryExhaustedError as e:
+            logger.error(f"Model provider retry exhausted: {e}")
+            result = ExecutionResult(
+                success=False,
+                iterations=iteration_count,
+                stop_reason="provider_error",
+                tool_calls_made=tool_calls_made,
+                execution_id=tracer.execution_id,
+                error=str(e),
+            )
+            await tracer.emit(
+                tracer.make_execution_failed(
+                    stop_reason="provider_error",
+                    iterations=iteration_count,
+                    tool_calls_made=tool_calls_made,
+                    error=e,
+                )
+            )
+            return result
+
         except Exception as e:
             logger.error(f"Execution failed: {e}")
             result = ExecutionResult(
@@ -484,6 +573,98 @@ class AgentExecutor:
             session_id: Session identifier (None in stateless executions)
             message: The new message to persist
         """
+
+    async def _generate_with_retry(
+        self,
+        request: ModelRequest,
+        tracer: ExecutionTracer,
+        iteration: int,
+    ) -> ModelResponse:
+        """Call model_provider.generate() with optional retry on transient failures.
+
+        Only ``ModelProviderConnectionError`` and ``ModelProviderResponseError``
+        are retried.  All other exceptions propagate immediately.
+
+        Tool execution is never wrapped by this method, so non-idempotent side
+        effects cannot be retried accidentally.
+
+        Args:
+            request: The model request to send.
+            tracer: Current execution tracer for event emission.
+            iteration: 1-based iteration index for event correlation.
+
+        Returns:
+            ModelResponse on success.
+
+        Raises:
+            ModelProviderRetryExhaustedError: When all attempts fail.
+            Any non-retryable exception from the provider.
+        """
+        policy = self.config.retry_policy
+        max_attempts = policy.max_attempts if policy else 1
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                model_start = time.monotonic()
+                response = await self.model_provider.generate(request)
+                model_elapsed_ms = (time.monotonic() - model_start) * 1000.0
+
+                tool_call_count = len(response.tool_calls) if response.tool_calls else 0
+                await tracer.emit_safe(
+                    tracer.make_model_request_completed(
+                        iteration=iteration,
+                        response_type=response.response_type,
+                        finish_reason=response.finish_reason,
+                        token_count=response.token_count,
+                        duration_ms=model_elapsed_ms,
+                        tool_call_count=tool_call_count,
+                        attempt=attempt,
+                    )
+                )
+                return response
+
+            except _RETRYABLE_PROVIDER_ERRORS as e:
+                will_retry = attempt < max_attempts
+
+                # Compute delay with exponential backoff and optional jitter
+                if will_retry and policy:
+                    raw_delay = min(
+                        policy.base_delay_s * (policy.backoff_factor ** (attempt - 1)),
+                        policy.max_delay_s,
+                    )
+                    if policy.jitter:
+                        raw_delay *= 1.0 + random.uniform(0, 0.5)  # noqa: S311
+                    delay_s = raw_delay
+                else:
+                    delay_s = 0.0
+
+                logger.warning(
+                    f"Model provider failed on attempt {attempt}/{max_attempts}: {e}"
+                    + (f" — retrying in {delay_s:.2f}s" if will_retry else " — no retry")
+                )
+
+                await tracer.emit_safe(
+                    tracer.make_model_request_failed(
+                        iteration=iteration,
+                        attempt=attempt,
+                        error=e,
+                        will_retry=will_retry,
+                        delay_s=delay_s,
+                    )
+                )
+
+                if will_retry:
+                    await asyncio.sleep(delay_s)
+                else:
+                    raise ModelProviderRetryExhaustedError(
+                        f"Model provider failed after {max_attempts} attempt(s): {e}"
+                    ) from e
+
+        # This line is unreachable: the loop either returns a response or raises.
+        # The explicit raise satisfies mypy's return-type checker.
+        raise ModelProviderRetryExhaustedError(  # pragma: no cover
+            "Model provider failed: no attempts were made"
+        )
 
     async def _execute_tool_call(
         self,

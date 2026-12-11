@@ -129,19 +129,66 @@ class PersistentAgentExecutor(AgentExecutor):
         # Build a session-aware tracer (carries session_id in every event)
         tracer = self._make_tracer(agent.name, session_id=session_id)
 
+        import asyncio as _asyncio
+
+        timeout = self.config.execution_timeout_s
+        result: ExecutionResult | None = None
         try:
-            result = await self._run_loop(
+            coro = self._run_loop(
                 agent=agent,
                 task=task,
                 tracer=tracer,
                 conversation_history=conversation_history,
                 session_id=session_id,
             )
+            if timeout > 0:
+                try:
+                    result = await _asyncio.wait_for(coro, timeout=timeout)
+                except _asyncio.TimeoutError:
+                    logger.error(
+                        f"Session execution timed out after {timeout}s (session={session_id})"
+                    )
+                    result = ExecutionResult(
+                        success=False,
+                        iterations=0,
+                        stop_reason="timed_out",
+                        tool_calls_made=0,
+                        execution_id=tracer.execution_id,
+                        error=f"Execution timed out after {timeout}s",
+                    )
+                    await tracer.emit(
+                        tracer.make_execution_timed_out(
+                            timeout_s=timeout,
+                            iterations=0,
+                            tool_calls_made=0,
+                        )
+                    )
+            else:
+                result = await coro
+
+        except _asyncio.CancelledError:
+            # Build a synthetic cancelled result so the session record is accurate.
+            # The CancelledError is re-raised after persisting.
+            result = ExecutionResult(
+                success=False,
+                iterations=0,
+                stop_reason="cancelled",
+                tool_calls_made=0,
+                execution_id=tracer.execution_id,
+                error="Execution was cancelled",
+            )
+            raise
         finally:
             self._active_session_id = None
-
-        await self.session_store.save_execution(session_id, result)
-        logger.debug(f"Saved execution result to session {session_id}")
+            if result is not None and self.session_store:
+                try:
+                    await self.session_store.save_execution(session_id, result)
+                    logger.debug(f"Saved execution result to session {session_id}")
+                except Exception as persist_err:
+                    logger.warning(
+                        f"Failed to persist execution result for session "
+                        f"{session_id}: {persist_err}"
+                    )
 
         return result, session
 
