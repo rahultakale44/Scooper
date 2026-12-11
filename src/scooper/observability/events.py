@@ -122,6 +122,38 @@ class ExecutionFailedEvent(BaseEvent):
     error_summary: str | None = None
 
 
+class ExecutionCancelledEvent(BaseEvent):
+    """Emitted when an execution is cancelled via asyncio.CancelledError.
+
+    Attributes:
+        iterations:      Number of iterations completed before cancellation.
+        tool_calls_made: Tool calls completed before cancellation.
+        duration_ms:     Wall-clock duration in milliseconds (best-effort).
+    """
+
+    event_type: Literal["execution.cancelled"] = "execution.cancelled"
+    iterations: int
+    tool_calls_made: int
+    duration_ms: float | None = None
+
+
+class ExecutionTimedOutEvent(BaseEvent):
+    """Emitted when execution is stopped because the wall-clock timeout expired.
+
+    Attributes:
+        timeout_s:       The configured timeout value in seconds.
+        iterations:      Iterations completed before the timeout.
+        tool_calls_made: Tool calls completed before the timeout.
+        duration_ms:     Actual elapsed time in milliseconds.
+    """
+
+    event_type: Literal["execution.timed_out"] = "execution.timed_out"
+    timeout_s: float
+    iterations: int
+    tool_calls_made: int
+    duration_ms: float | None = None
+
+
 # ---------------------------------------------------------------------------
 # Model interactions
 # ---------------------------------------------------------------------------
@@ -150,6 +182,7 @@ class ModelRequestCompletedEvent(BaseEvent):
         token_count:   Token count from the response, if reported.
         duration_ms:   Time spent waiting for the model, in milliseconds.
         tool_call_count: Number of tool calls requested (0 for text responses).
+        attempt:       Which attempt this was (1 = first attempt, 2+ = retry).
     """
 
     event_type: Literal["model.request.completed"] = "model.request.completed"
@@ -159,6 +192,29 @@ class ModelRequestCompletedEvent(BaseEvent):
     token_count: int | None = None
     duration_ms: float | None = None
     tool_call_count: int = 0
+    attempt: int = 1
+
+
+class ModelRequestFailedEvent(BaseEvent):
+    """Emitted when a model provider ``generate()`` call fails (before any retry).
+
+    Attributes:
+        iteration:     The 1-based loop iteration index.
+        attempt:       Which attempt just failed (1 = first try).
+        error_type:    Python exception class name.
+        error_summary: Short, non-sensitive error description (≤200 chars).
+        will_retry:    True if another attempt will be made.
+        delay_s:       Seconds the executor will sleep before the next attempt
+                       (0.0 when ``will_retry`` is False).
+    """
+
+    event_type: Literal["model.request.failed"] = "model.request.failed"
+    iteration: int
+    attempt: int
+    error_type: str
+    error_summary: str
+    will_retry: bool
+    delay_s: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +391,11 @@ ScooperEvent = (
     ExecutionStartedEvent
     | ExecutionCompletedEvent
     | ExecutionFailedEvent
+    | ExecutionCancelledEvent
+    | ExecutionTimedOutEvent
     | ModelRequestStartedEvent
     | ModelRequestCompletedEvent
+    | ModelRequestFailedEvent
     | ToolCallRequestedEvent
     | ToolCallStartedEvent
     | ToolCallCompletedEvent
@@ -355,9 +414,12 @@ __all__ = [
     "ExecutionStartedEvent",
     "ExecutionCompletedEvent",
     "ExecutionFailedEvent",
+    "ExecutionCancelledEvent",
+    "ExecutionTimedOutEvent",
     # Model
     "ModelRequestStartedEvent",
     "ModelRequestCompletedEvent",
+    "ModelRequestFailedEvent",
     # Tool lifecycle
     "ToolCallRequestedEvent",
     "ToolCallStartedEvent",

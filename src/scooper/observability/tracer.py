@@ -341,6 +341,7 @@ class ExecutionTracer:
         token_count: int | None,
         duration_ms: float,
         tool_call_count: int = 0,
+        attempt: int = 1,
     ) -> BaseEvent:
         from scooper.observability.events import ModelRequestCompletedEvent
 
@@ -352,6 +353,58 @@ class ExecutionTracer:
             token_count=token_count,
             duration_ms=duration_ms,
             tool_call_count=tool_call_count,
+            attempt=attempt,
+        )
+
+    def make_model_request_failed(
+        self,
+        iteration: int,
+        attempt: int,
+        error: Exception,
+        will_retry: bool,
+        delay_s: float = 0.0,
+    ) -> BaseEvent:
+        from scooper.observability.events import ModelRequestFailedEvent
+
+        raw = str(error)
+        return ModelRequestFailedEvent(
+            **self._base_kwargs(),
+            iteration=iteration,
+            attempt=attempt,
+            error_type=type(error).__name__,
+            error_summary=raw[:200] + ("…" if len(raw) > 200 else ""),
+            will_retry=will_retry,
+            delay_s=delay_s,
+        )
+
+    def make_execution_cancelled(
+        self,
+        iterations: int,
+        tool_calls_made: int,
+    ) -> BaseEvent:
+        from scooper.observability.events import ExecutionCancelledEvent
+
+        return ExecutionCancelledEvent(
+            **self._base_kwargs(),
+            iterations=iterations,
+            tool_calls_made=tool_calls_made,
+            duration_ms=self.elapsed_ms(),
+        )
+
+    def make_execution_timed_out(
+        self,
+        timeout_s: float,
+        iterations: int,
+        tool_calls_made: int,
+    ) -> BaseEvent:
+        from scooper.observability.events import ExecutionTimedOutEvent
+
+        return ExecutionTimedOutEvent(
+            **self._base_kwargs(),
+            timeout_s=timeout_s,
+            iterations=iterations,
+            tool_calls_made=tool_calls_made,
+            duration_ms=self.elapsed_ms(),
         )
 
     def make_tool_call_requested(
