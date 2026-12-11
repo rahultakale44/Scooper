@@ -36,6 +36,7 @@ Scooper is currently in Phase 2 of development, implementing multi-step agent ex
 - **Resumable agent sessions** with full conversation context across restarts
 - **Tool safety and permissions** with allowlist/denylist, approval workflows, and execution limits
 - **Structured observability** with typed events, execution IDs, permission audit trail, and custom event sinks
+- **Runtime reliability** with optional retry policy, execution timeout, and consistent cancellation handling
 - Deterministic unit testing infrastructure
 
 ### Planned 🎯
@@ -90,6 +91,7 @@ Scooper implements multi-step agent execution with tool integration and supports
 - **Resumable Sessions**: [`examples/resumable_sessions.py`](examples/resumable_sessions.py) - Complete resumable conversation workflow
 - **Safe Tool Execution**: [`examples/safe_tool_execution.py`](examples/safe_tool_execution.py) - Permission policies, approval workflows, and execution limits
 - **Observability**: [`examples/observability.py`](examples/observability.py) - Structured events, execution IDs, and audit logging
+- **Runtime Reliability**: [`examples/runtime_reliability.py`](examples/runtime_reliability.py) - Retry, timeout, and cancellation
 
 ### Ollama Agent Example
 
@@ -659,6 +661,75 @@ python examples/observability.py
 ```
 
 Demonstrates successful execution, permission denial, approval workflow, and concurrent execution ID isolation.
+
+## Runtime Reliability
+
+Scooper's execution engine handles transient failures, timeouts, and cancellations predictably.
+
+### Retry Policy
+
+Add a `RetryPolicy` to `ScooperConfig` to automatically retry model provider calls on transient connection and response errors.
+
+```python
+from scooper.config import RetryPolicy, ScooperConfig
+
+config = ScooperConfig(
+    retry_policy=RetryPolicy(
+        max_attempts=3,       # total attempts including the first
+        base_delay_s=1.0,     # delay before first retry
+        backoff_factor=2.0,   # doubles the delay after each failure
+        max_delay_s=60.0,     # cap on computed delay
+        jitter=True,          # add random jitter to avoid thundering herd
+    )
+)
+```
+
+**Retry applies only to `ModelProviderConnectionError` and `ModelProviderResponseError`.**
+
+Retry is never applied to:
+- Tool execution (tools may have external side effects that cannot be undone)
+- Permission or approval denials
+- Input validation errors
+- Any non-`ModelProviderError` exception
+
+When all attempts fail, `stop_reason` is `"provider_error"` and `error` names the exception type.
+
+### Execution Timeout
+
+Set `execution_timeout_s` to cap the wall-clock time of an entire execution:
+
+```python
+config = ScooperConfig(execution_timeout_s=30.0)
+```
+
+When the timeout fires, `stop_reason` is `"timed_out"` and an `execution.timed_out` event is emitted.  The default (`0.0`) means no timeout.
+
+### Cancellation
+
+`asyncio.CancelledError` propagates correctly through all executor paths.  An `execution.cancelled` event is emitted before the error re-raises.  When using `PersistentAgentExecutor`, the session's execution record is saved with `stop_reason="cancelled"` before the error propagates.
+
+### Failure Classification
+
+| Scenario | `stop_reason` | Retried? |
+|---|---|---|
+| Transient provider error (with retry policy) | `"completed"` after retry | ✅ |
+| All retry attempts fail | `"provider_error"` | ✅ (then exhausted) |
+| Provider error without retry policy | `"provider_error"` | ❌ |
+| Provider unhealthy at startup | `"provider_unhealthy"` | ❌ |
+| Max iterations exceeded | `"max_iterations"` | ❌ |
+| Tool permission denied | `"tool_permission_denied"` | ❌ |
+| Tool execution limit exceeded | `"tool_limit_exceeded"` | ❌ |
+| Wall-clock timeout | `"timed_out"` | ❌ |
+| asyncio cancellation | raises `CancelledError` | ❌ |
+
+### Example
+
+```python
+# examples/runtime_reliability.py — full working demonstration
+python examples/runtime_reliability.py
+```
+
+Demonstrates retry success, retry exhaustion, timeout, and cancellation.
 
 ## Session Persistence
 
