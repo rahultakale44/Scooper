@@ -617,9 +617,11 @@ An `EventSink` is any async callable that accepts a `ScooperEvent`:
 ```python
 from scooper.observability import ScooperEvent
 
+
 class MyDatabaseSink:
     async def __call__(self, event: ScooperEvent) -> None:
         await db.insert("events", event.model_dump())
+
 
 tracer = ExecutionTracer(agent_name="agent", sinks=[MyDatabaseSink()])
 ```
