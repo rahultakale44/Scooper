@@ -2,10 +2,15 @@
 
 This module provides integration with Ollama, allowing Scooper to use
 local LLMs through the Ollama API for agent execution.
+
+Both non-streaming (``generate``) and streaming (``generate_stream``)
+modes are supported.  Streaming uses Ollama's NDJSON streaming endpoint
+(``stream: true``).
 """
 
 import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -18,20 +23,22 @@ from scooper.exceptions import (
 )
 from scooper.models.base import (
     Message,
-    ModelProvider,
     ModelRequest,
     ModelResponse,
+    StreamChunk,
+    StreamingModelProvider,
     ToolCall,
 )
 
 logger = logging.getLogger(__name__)
 
 
-class OllamaModelProvider(ModelProvider):
+class OllamaModelProvider(StreamingModelProvider):
     """Ollama model provider for local LLM execution.
 
     This provider connects to a local or remote Ollama instance and supports:
     - Text generation with conversation history
+    - Token-by-token streaming via ``generate_stream``
     - Tool calling (if supported by the model)
     - Configurable timeouts and model selection
     - Health checking
@@ -55,10 +62,7 @@ class OllamaModelProvider(ModelProvider):
         logger.info(f"Initialized OllamaModelProvider with model={config.model_name}")
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
-        """Generate a response from Ollama.
-
-        Converts Scooper's ModelRequest into Ollama's chat API format,
-        handles tool calls if supported, and returns a structured response.
+        """Generate a complete (non-streaming) response from Ollama.
 
         Args:
             request: The model request with prompt or messages
@@ -72,19 +76,15 @@ class OllamaModelProvider(ModelProvider):
             ModelProviderError: For other provider errors
         """
         try:
-            # Convert request to Ollama format
-            ollama_request = self._convert_request(request)
+            ollama_request = self._convert_request(request, stream=False)
 
             logger.debug(f"Sending request to Ollama: model={self.config.model_name}")
 
-            # Make API request
             response = await self.client.post("/api/chat", json=ollama_request)
             response.raise_for_status()
 
-            # Parse response
             response_data = response.json()
 
-            # Convert to ModelResponse
             return self._convert_response(response_data)
 
         except httpx.TimeoutException as e:
@@ -112,6 +112,101 @@ class OllamaModelProvider(ModelProvider):
             logger.error(error_msg)
             raise ModelProviderError(error_msg) from e
 
+    async def generate_stream(self, request: ModelRequest) -> AsyncIterator[StreamChunk]:
+        """Stream a response from Ollama token by token.
+
+        Uses Ollama's NDJSON streaming mode (``stream: true``).  Each line of
+        the response is a JSON object; the final line has ``"done": true`` and
+        carries response metadata.
+
+        Args:
+            request: The model request to send.
+
+        Yields:
+            StreamChunk objects.  Content chunks have ``is_final=False``.
+            The last chunk has ``is_final=True`` and carries the assembled
+            ``ModelResponse`` in ``final_response``.
+
+        Raises:
+            ModelProviderConnectionError: On connection or timeout failure.
+            ModelProviderResponseError: If the stream contains invalid data.
+        """
+        return self._stream_generator(request)
+
+    async def _stream_generator(self, request: ModelRequest) -> AsyncIterator[StreamChunk]:
+        """Internal async generator that drives the Ollama stream."""
+        ollama_request = self._convert_request(request, stream=True)
+        accumulated_content = ""
+        final_data: dict[str, Any] | None = None
+
+        try:
+            async with self.client.stream("POST", "/api/chat", json=ollama_request) as response:
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as e:
+                    raise ModelProviderConnectionError(
+                        f"Ollama returned HTTP {e.response.status_code}"
+                    ) from e
+
+                async for line in response.aiter_lines():
+                    line = line.strip()
+                    if not line:
+                        continue
+
+                    try:
+                        chunk_data = json.loads(line)
+                    except json.JSONDecodeError as e:
+                        raise ModelProviderResponseError(
+                            f"Invalid JSON in Ollama stream: {e}"
+                        ) from e
+
+                    done = chunk_data.get("done", False)
+
+                    if done:
+                        # Final chunk — assemble the complete ModelResponse
+                        final_data = chunk_data
+                        final_response = self._convert_streaming_final(
+                            accumulated_content, final_data
+                        )
+                        yield StreamChunk(
+                            content="",
+                            is_final=True,
+                            final_response=final_response,
+                        )
+                        return
+
+                    # Content chunk
+                    message = chunk_data.get("message", {})
+                    content = message.get("content", "")
+                    if content:
+                        accumulated_content += content
+                        yield StreamChunk(content=content, is_final=False)
+
+        except httpx.TimeoutException as e:
+            raise ModelProviderConnectionError(
+                f"Ollama stream timed out after {self.config.timeout_seconds}s"
+            ) from e
+
+        except httpx.ConnectError as e:
+            raise ModelProviderConnectionError(
+                f"Failed to connect to Ollama at {self.config.base_url}. Is Ollama running?"
+            ) from e
+
+        except (ModelProviderConnectionError, ModelProviderResponseError):
+            raise
+
+        except Exception as e:
+            raise ModelProviderError(f"Unexpected error during Ollama stream: {e}") from e
+
+        # Stream ended without a done=True chunk
+        if final_data is None and accumulated_content:
+            final_response = ModelResponse(
+                response_type="text",
+                content=accumulated_content,
+                finish_reason="incomplete",
+            )
+            yield StreamChunk(content="", is_final=True, final_response=final_response)
+
     async def health_check(self) -> bool:
         """Check if Ollama is available and healthy.
 
@@ -136,40 +231,36 @@ class OllamaModelProvider(ModelProvider):
         """Async context manager exit - close HTTP client."""
         await self.client.aclose()
 
-    def _convert_request(self, request: ModelRequest) -> dict[str, Any]:
+    def _convert_request(self, request: ModelRequest, stream: bool = False) -> dict[str, Any]:
         """Convert Scooper ModelRequest to Ollama chat format.
 
         Args:
             request: Scooper ModelRequest
+            stream: Whether to request streaming mode
 
         Returns:
             Dict in Ollama API format
         """
         ollama_messages = []
 
-        # Convert messages or prompt
         if request.messages:
             for msg in request.messages:
                 ollama_msg = self._convert_message(msg)
                 if ollama_msg:
                     ollama_messages.append(ollama_msg)
         elif request.prompt:
-            # Simple prompt becomes a user message
             ollama_messages.append({"role": "user", "content": request.prompt})
 
-        # Build request
-        ollama_request = {
+        ollama_request: dict[str, Any] = {
             "model": self.config.model_name,
             "messages": ollama_messages,
-            "stream": False,  # Non-streaming for simplicity
+            "stream": stream,
         }
 
-        # Add optional parameters
         options: dict[str, Any] = {}
         if request.temperature is not None:
             options["temperature"] = request.temperature
 
-        # Note: Ollama uses num_predict for max tokens
         if request.max_tokens:
             options["num_predict"] = request.max_tokens
 
@@ -194,12 +285,12 @@ class OllamaModelProvider(ModelProvider):
             return {"role": "user", "content": message.content or ""}
 
         elif message.role == "assistant":
-            ollama_msg: dict[str, Any] = {"role": "assistant", "content": message.content or ""}
+            ollama_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": message.content or "",
+            }
 
-            # Handle tool calls if present
             if message.tool_calls:
-                # Ollama supports tool calls in newer versions
-                # Format: {"role": "assistant", "content": "", "tool_calls": [...]}
                 tool_calls_data: list[dict[str, Any]] = []
                 for tc in message.tool_calls:
                     tool_calls_data.append(
@@ -214,7 +305,6 @@ class OllamaModelProvider(ModelProvider):
             return ollama_msg
 
         elif message.role == "tool":
-            # Tool results are returned as tool messages
             return {
                 "role": "tool",
                 "content": message.content or "",
@@ -224,7 +314,7 @@ class OllamaModelProvider(ModelProvider):
         return None
 
     def _convert_response(self, response_data: dict[str, Any]) -> ModelResponse:
-        """Convert Ollama response to Scooper ModelResponse.
+        """Convert a complete Ollama response to Scooper ModelResponse.
 
         Args:
             response_data: Ollama API response data
@@ -238,10 +328,8 @@ class OllamaModelProvider(ModelProvider):
         try:
             message = response_data["message"]
 
-            # Check for tool calls
             tool_calls_data = message.get("tool_calls")
             if tool_calls_data:
-                # Parse tool calls
                 tool_calls = []
                 for tc_data in tool_calls_data:
                     function = tc_data.get("function", {})
@@ -265,10 +353,8 @@ class OllamaModelProvider(ModelProvider):
                     },
                 )
 
-            # Regular text response
             content = message.get("content", "")
 
-            # Determine finish reason
             done = response_data.get("done", False)
             done_reason = response_data.get("done_reason", "")
 
@@ -297,3 +383,68 @@ class OllamaModelProvider(ModelProvider):
 
         except KeyError as e:
             raise ModelProviderResponseError(f"Missing required field in response: {e}") from e
+
+    def _convert_streaming_final(
+        self,
+        accumulated_content: str,
+        final_data: dict[str, Any],
+    ) -> ModelResponse:
+        """Assemble the final ModelResponse from accumulated stream content.
+
+        Args:
+            accumulated_content: All text content received so far.
+            final_data: The terminal stream object (done=True).
+
+        Returns:
+            Assembled ModelResponse.
+        """
+        done_reason = final_data.get("done_reason", "")
+        finish_reason = "completed"
+        if done_reason == "length":
+            finish_reason = "length"
+        elif done_reason == "stop":
+            finish_reason = "stop"
+
+        # Streaming mode does not currently deliver tool calls incrementally
+        # via NDJSON — the final message object may carry them.
+        message = final_data.get("message", {})
+        tool_calls_data = message.get("tool_calls")
+
+        if tool_calls_data:
+            tool_calls = []
+            for tc_data in tool_calls_data:
+                function = tc_data.get("function", {})
+                tool_calls.append(
+                    ToolCall(
+                        id=tc_data.get("id", ""),
+                        name=function.get("name", ""),
+                        arguments=function.get("arguments", {}),
+                    )
+                )
+            return ModelResponse(
+                response_type="tool_calls",
+                content=accumulated_content or message.get("content"),
+                tool_calls=tool_calls,
+                finish_reason="tool_calls",
+                metadata={
+                    "model": final_data.get("model"),
+                    "done_reason": done_reason,
+                    "eval_count": final_data.get("eval_count"),
+                    "prompt_eval_count": final_data.get("prompt_eval_count"),
+                    "streaming": True,
+                },
+            )
+
+        return ModelResponse(
+            response_type="text",
+            content=accumulated_content,
+            finish_reason=finish_reason,
+            metadata={
+                "model": final_data.get("model"),
+                "done_reason": done_reason,
+                "eval_count": final_data.get("eval_count"),
+                "prompt_eval_count": final_data.get("prompt_eval_count"),
+                "total_duration": final_data.get("total_duration"),
+                "streaming": True,
+            },
+        )

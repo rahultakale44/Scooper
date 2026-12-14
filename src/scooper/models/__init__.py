@@ -5,9 +5,11 @@ from scooper.models.base import (
     ModelProvider,
     ModelRequest,
     ModelResponse,
+    StreamChunk,
+    StreamingModelProvider,
     ToolCall,
 )
-from scooper.models.fake import FakeModelProvider
+from scooper.models.fake import FakeModelProvider, FakeStreamingModelProvider
 from scooper.models.ollama import OllamaModelProvider
 
 __all__ = [
@@ -15,7 +17,10 @@ __all__ = [
     "ModelProvider",
     "ModelRequest",
     "ModelResponse",
+    "StreamChunk",
+    "StreamingModelProvider",
     "ToolCall",
     "FakeModelProvider",
+    "FakeStreamingModelProvider",
     "OllamaModelProvider",
 ]

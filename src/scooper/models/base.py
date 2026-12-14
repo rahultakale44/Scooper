@@ -5,6 +5,7 @@ providers must implement, enabling provider-independent agent execution.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -215,3 +216,76 @@ class ModelProvider(ABC):
             True if the provider is healthy, False otherwise
         """
         pass
+
+
+# ---------------------------------------------------------------------------
+# Streaming extensions
+# ---------------------------------------------------------------------------
+
+
+class StreamChunk:
+    """A single incremental chunk from a streaming model response.
+
+    ``StreamChunk`` is a plain class (not Pydantic) to minimise overhead in
+    the hot path of streaming delivery.
+
+    Attributes:
+        content:        Incremental text content for this chunk.  Empty string
+                        when this chunk carries no new text (e.g. a final
+                        metadata-only chunk).
+        is_final:       True on the last chunk of the stream.  After a final
+                        chunk no more chunks will be yielded.
+        final_response: The assembled ``ModelResponse`` for the complete
+                        message.  Set only on the final chunk; None otherwise.
+    """
+
+    __slots__ = ("content", "is_final", "final_response")
+
+    def __init__(
+        self,
+        content: str,
+        is_final: bool = False,
+        final_response: ModelResponse | None = None,
+    ) -> None:
+        self.content = content
+        self.is_final = is_final
+        self.final_response = final_response
+
+    def __repr__(self) -> str:
+        return (
+            f"StreamChunk(content={self.content!r}, "
+            f"is_final={self.is_final}, "
+            f"final_response={self.final_response!r})"
+        )
+
+
+class StreamingModelProvider(ModelProvider):
+    """Base class for model providers that support token-by-token streaming.
+
+    Providers that support streaming must inherit from this class and
+    implement ``generate_stream`` in addition to the standard ``generate``.
+
+    Providers that do *not* support streaming should continue to inherit
+    from ``ModelProvider`` directly.  The runtime detects streaming support
+    at execution time via ``isinstance(provider, StreamingModelProvider)``.
+    """
+
+    @abstractmethod
+    async def generate_stream(self, request: ModelRequest) -> "AsyncIterator[StreamChunk]":
+        """Stream a model response as incremental chunks.
+
+        The returned async iterator yields one or more ``StreamChunk`` objects.
+        The final chunk always has ``is_final=True`` and carries the assembled
+        ``ModelResponse`` in ``final_response``.
+
+        Args:
+            request: The model request to send.
+
+        Yields:
+            StreamChunk objects in delivery order.
+
+        Raises:
+            ModelProviderConnectionError: If the connection fails.
+            ModelProviderResponseError: If the stream contains invalid data.
+        """
+        ...  # pragma: no cover

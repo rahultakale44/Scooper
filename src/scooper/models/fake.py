@@ -2,12 +2,22 @@
 
 This provider returns predictable responses without making any network calls,
 enabling reliable unit tests and development without external dependencies.
+
+``FakeModelProvider`` returns complete responses (non-streaming).
+``FakeStreamingModelProvider`` delivers each response as a sequence of
+word-by-word chunks, then a final chunk — suitable for testing streaming paths.
 """
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
 
 from scooper.models.base import (
     ModelProvider,
     ModelRequest,
     ModelResponse,
+    StreamChunk,
+    StreamingModelProvider,
 )
 
 
@@ -90,3 +100,82 @@ class FakeModelProvider(ModelProvider):
             True unless fail_health_check is True
         """
         return not self.fail_health_check
+
+
+class FakeStreamingModelProvider(StreamingModelProvider):
+    """A fake streaming model provider for deterministic test of the streaming path.
+
+    Delivers each scripted ``ModelResponse`` as a stream of word-by-word
+    ``StreamChunk`` objects followed by a final chunk carrying the assembled
+    ``ModelResponse``.  When a scripted response has ``response_type="tool_calls"``,
+    it is delivered as a single empty-content chunk followed by the final chunk.
+
+    Args:
+        scripted_responses: Responses to return in sequence.
+        word_delimiter: Character used to split text into chunks (default: space).
+        fail_health_check: If True, ``health_check`` returns False.
+    """
+
+    def __init__(
+        self,
+        scripted_responses: list[ModelResponse] | None = None,
+        word_delimiter: str = " ",
+        fail_health_check: bool = False,
+    ) -> None:
+        self._scripted = scripted_responses or []
+        self._delimiter = word_delimiter
+        self._fail_health = fail_health_check
+        self._index = 0
+
+    async def generate(self, request: ModelRequest) -> ModelResponse:  # noqa: ARG002
+        """Return the next scripted response (non-streaming mode)."""
+        if self._scripted and self._index < len(self._scripted):
+            resp = self._scripted[self._index]
+            self._index += 1
+            return resp
+        return ModelResponse(
+            response_type="text",
+            content="",
+            finish_reason="completed",
+        )
+
+    async def generate_stream(self, request: ModelRequest) -> AsyncIterator[StreamChunk]:
+        """Yield the next scripted response as a stream of word chunks."""
+        return self._stream_response(request)
+
+    async def _stream_response(self, request: ModelRequest) -> AsyncIterator[StreamChunk]:  # noqa: ARG002
+        """Internal async generator that simulates token-by-token delivery."""
+        if not self._scripted or self._index >= len(self._scripted):
+            # No more scripted responses — yield an empty final chunk
+            yield StreamChunk(
+                content="",
+                is_final=True,
+                final_response=ModelResponse(
+                    response_type="text", content="", finish_reason="completed"
+                ),
+            )
+            return
+
+        response = self._scripted[self._index]
+        self._index += 1
+
+        if response.response_type == "tool_calls":
+            # Tool-call responses are not chunked — deliver in one final chunk
+            yield StreamChunk(content="", is_final=True, final_response=response)
+            return
+
+        # Text response — deliver word by word
+        content = response.content or ""
+        words = content.split(self._delimiter)
+
+        for i, word in enumerate(words):
+            is_last_word = i == len(words) - 1
+            chunk_text = word if is_last_word else word + self._delimiter
+            if chunk_text:
+                yield StreamChunk(content=chunk_text, is_final=False)
+
+        # Final chunk with the assembled response
+        yield StreamChunk(content="", is_final=True, final_response=response)
+
+    async def health_check(self) -> bool:
+        return not self._fail_health
