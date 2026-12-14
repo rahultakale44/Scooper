@@ -675,11 +675,11 @@ from scooper.config import RetryPolicy, ScooperConfig
 
 config = ScooperConfig(
     retry_policy=RetryPolicy(
-        max_attempts=3,       # total attempts including the first
-        base_delay_s=1.0,     # delay before first retry
-        backoff_factor=2.0,   # doubles the delay after each failure
-        max_delay_s=60.0,     # cap on computed delay
-        jitter=True,          # add random jitter to avoid thundering herd
+        max_attempts=3,  # total attempts including the first
+        base_delay_s=1.0,  # delay before first retry
+        backoff_factor=2.0,  # doubles the delay after each failure
+        max_delay_s=60.0,  # cap on computed delay
+        jitter=True,  # add random jitter to avoid thundering herd
     )
 )
 ```
