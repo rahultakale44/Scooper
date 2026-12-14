@@ -37,6 +37,7 @@ Scooper is currently in Phase 2 of development, implementing multi-step agent ex
 - **Tool safety and permissions** with allowlist/denylist, approval workflows, and execution limits
 - **Structured observability** with typed events, execution IDs, permission audit trail, and custom event sinks
 - **Runtime reliability** with optional retry policy, execution timeout, and consistent cancellation handling
+- **Token-by-token streaming** via `AgentStream` with typed events, Ollama streaming support, and graceful fallback
 - Deterministic unit testing infrastructure
 
 ### Planned 🎯
@@ -92,6 +93,7 @@ Scooper implements multi-step agent execution with tool integration and supports
 - **Safe Tool Execution**: [`examples/safe_tool_execution.py`](examples/safe_tool_execution.py) - Permission policies, approval workflows, and execution limits
 - **Observability**: [`examples/observability.py`](examples/observability.py) - Structured events, execution IDs, and audit logging
 - **Runtime Reliability**: [`examples/runtime_reliability.py`](examples/runtime_reliability.py) - Retry, timeout, and cancellation
+- **Streaming Agent**: [`examples/streaming_agent.py`](examples/streaming_agent.py) - Token-by-token streaming with tool calls
 
 ### Ollama Agent Example
 
@@ -661,6 +663,69 @@ python examples/observability.py
 ```
 
 Demonstrates successful execution, permission denial, approval workflow, and concurrent execution ID isolation.
+
+## Streaming
+
+Scooper supports token-by-token streaming for providers that implement ``StreamingModelProvider``.  The ``AgentStream`` async iterator delivers typed events as they occur, so you can print text to the user immediately without waiting for the full response.
+
+### Quick Start
+
+```python
+from scooper.runtime import AgentExecutor, StreamCompletionEvent, TextChunkEvent
+
+async for event in executor.execute_stream(agent, task):
+    if isinstance(event, TextChunkEvent):
+        print(event.content, end="", flush=True)
+    elif isinstance(event, StreamCompletionEvent):
+        print(f"\nDone — {event.result.stop_reason}")
+```
+
+### Stream Event Types
+
+| Event | When |
+|---|---|
+| `TextChunkEvent` | Each non-empty text chunk from the model |
+| `ToolCallNotificationEvent` | Model requests a tool, before execution |
+| `ToolResultEvent` | Tool execution completes |
+| `ExecutionObservabilityEvent` | Any structured observability event from the tracer |
+| `StreamCompletionEvent` | Execution finished successfully |
+| `StreamErrorEvent` | Execution stopped due to an error |
+
+All events carry an `execution_id` field for correlation.
+
+### Provider Compatibility
+
+| Provider | Streaming | Notes |
+|---|---|---|
+| `OllamaModelProvider` | ✅ | NDJSON streaming via `stream: true` |
+| `FakeStreamingModelProvider` | ✅ | Word-by-word delivery for deterministic tests |
+| `FakeModelProvider` | ❌ (fallback) | Served as a single `StreamCompletionEvent` |
+
+Providers that do not implement `StreamingModelProvider` work transparently — the caller receives a `StreamCompletionEvent` without any `TextChunkEvent` objects.
+
+### Cancellation
+
+Break out of the stream loop or use the context manager — the background task is cancelled cleanly:
+
+```python
+async with executor.execute_stream(agent, task) as stream:
+    async for event in stream:
+        if isinstance(event, TextChunkEvent):
+            print(event.content, end="", flush=True)
+            if should_stop:
+                break  # context manager cancels the task
+```
+
+### Execution Timeout
+
+``ScooperConfig.execution_timeout_s`` applies to streaming runs just as to ordinary ``execute()`` calls.
+
+### Example
+
+```python
+# examples/streaming_agent.py — full working demonstration
+python examples/streaming_agent.py
+```
 
 ## Runtime Reliability
 
