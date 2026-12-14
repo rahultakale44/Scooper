@@ -8,7 +8,10 @@ import asyncio
 import logging
 import random
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from scooper.runtime.stream import AgentStream
 
 from pydantic import BaseModel, Field
 
@@ -172,6 +175,35 @@ class AgentExecutor:
                 sinks=list(self._tracer_factory._sinks),
             )
         return null_tracer(agent_name=agent_name, session_id=session_id)
+
+    def execute_stream(self, agent: Agent, task: str) -> "AgentStream":
+        """Return a streaming interface for an agent execution.
+
+        Returns an ``AgentStream`` that yields typed ``AgentStreamEvent``
+        objects.  Text arrives incrementally when the provider supports
+        streaming; otherwise the full response is delivered as a single
+        ``TextChunkEvent``.
+
+        The stream is an async context manager and an async iterator.
+        It drives the same execution loop as ``execute()`` and applies
+        the same permission enforcement, retries and timeouts.
+
+        Args:
+            agent: The agent to execute.
+            task:  The task prompt.
+
+        Returns:
+            An ``AgentStream`` instance.
+
+        Example::
+
+            async for event in executor.execute_stream(agent, task):
+                if isinstance(event, TextChunkEvent):
+                    print(event.content, end="", flush=True)
+        """
+        from scooper.runtime.stream import AgentStream
+
+        return AgentStream(executor=self, agent=agent, task=task)
 
     async def execute(self, agent: Agent, task: str) -> ExecutionResult:
         """Execute an agent on a given task with multi-step tool integration.
