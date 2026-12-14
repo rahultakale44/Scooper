@@ -407,6 +407,54 @@ class ExecutionTracer:
             duration_ms=self.elapsed_ms(),
         )
 
+    def make_stream_started(self, iteration: int) -> BaseEvent:
+        from scooper.observability.events import StreamStartedEvent
+
+        return StreamStartedEvent(
+            **self._base_kwargs(),
+            iteration=iteration,
+        )
+
+    def make_stream_chunk(self, iteration: int, chunk_index: int, content_len: int) -> BaseEvent:
+        from scooper.observability.events import StreamChunkEvent
+
+        return StreamChunkEvent(
+            **self._base_kwargs(),
+            iteration=iteration,
+            chunk_index=chunk_index,
+            content_len=content_len,
+        )
+
+    def make_stream_completed(
+        self,
+        iteration: int,
+        total_chunks: int,
+        total_chars: int,
+        response_type: str,
+        finish_reason: str,
+    ) -> BaseEvent:
+        from scooper.observability.events import StreamCompletedEvent
+
+        return StreamCompletedEvent(
+            **self._base_kwargs(),
+            iteration=iteration,
+            total_chunks=total_chunks,
+            total_chars=total_chars,
+            response_type=response_type,
+            finish_reason=finish_reason,
+        )
+
+    def make_stream_error(self, iteration: int, error: Exception) -> BaseEvent:
+        from scooper.observability.events import StreamErrorEvent
+
+        raw = str(error)
+        return StreamErrorEvent(
+            **self._base_kwargs(),
+            iteration=iteration,
+            error_type=type(error).__name__,
+            error_summary=raw[:200] + ("…" if len(raw) > 200 else ""),
+        )
+
     def make_tool_call_requested(
         self,
         tool_call_id: str,

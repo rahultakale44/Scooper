@@ -384,6 +384,72 @@ class ToolApprovalDeniedEvent(BaseEvent):
 
 
 # ---------------------------------------------------------------------------
+# Streaming events
+# ---------------------------------------------------------------------------
+
+
+class StreamStartedEvent(BaseEvent):
+    """Emitted when a streaming response begins.
+
+    Attributes:
+        iteration: The 1-based model loop iteration index.
+    """
+
+    event_type: Literal["stream.started"] = "stream.started"
+    iteration: int
+
+
+class StreamChunkEvent(BaseEvent):
+    """Emitted for each non-empty text chunk received from the stream.
+
+    Attributes:
+        iteration:    The 1-based model loop iteration index.
+        chunk_index:  0-based index of this chunk within the stream.
+        content_len:  Length of the chunk content in characters.
+                      The content itself is never included for privacy.
+    """
+
+    event_type: Literal["stream.chunk"] = "stream.chunk"
+    iteration: int
+    chunk_index: int
+    content_len: int
+
+
+class StreamCompletedEvent(BaseEvent):
+    """Emitted when a stream finishes successfully (done=True received).
+
+    Attributes:
+        iteration:   The 1-based model loop iteration index.
+        total_chunks: Total number of content chunks delivered.
+        total_chars:  Total character count across all chunks.
+        response_type: ``"text"`` or ``"tool_calls"``.
+        finish_reason: Provider-reported finish reason.
+    """
+
+    event_type: Literal["stream.completed"] = "stream.completed"
+    iteration: int
+    total_chunks: int
+    total_chars: int
+    response_type: str
+    finish_reason: str
+
+
+class StreamErrorEvent(BaseEvent):
+    """Emitted when a stream fails mid-flight.
+
+    Attributes:
+        iteration:     The 1-based model loop iteration index.
+        error_type:    Python exception class name.
+        error_summary: Short, non-sensitive description (≤200 chars).
+    """
+
+    event_type: Literal["stream.error"] = "stream.error"
+    iteration: int
+    error_type: str
+    error_summary: str
+
+
+# ---------------------------------------------------------------------------
 # Union type for type-checking event sinks
 # ---------------------------------------------------------------------------
 
@@ -405,6 +471,10 @@ ScooperEvent = (
     | ToolApprovalRequestedEvent
     | ToolApprovalGrantedEvent
     | ToolApprovalDeniedEvent
+    | StreamStartedEvent
+    | StreamChunkEvent
+    | StreamCompletedEvent
+    | StreamErrorEvent
 )
 
 __all__ = [
@@ -432,4 +502,9 @@ __all__ = [
     "ToolApprovalRequestedEvent",
     "ToolApprovalGrantedEvent",
     "ToolApprovalDeniedEvent",
+    # Streaming
+    "StreamStartedEvent",
+    "StreamChunkEvent",
+    "StreamCompletedEvent",
+    "StreamErrorEvent",
 ]

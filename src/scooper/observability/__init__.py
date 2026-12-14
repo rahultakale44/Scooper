@@ -32,6 +32,10 @@ from scooper.observability.events import (
     ModelRequestFailedEvent,
     ModelRequestStartedEvent,
     ScooperEvent,
+    StreamChunkEvent,
+    StreamCompletedEvent,
+    StreamErrorEvent,
+    StreamStartedEvent,
     ToolApprovalDeniedEvent,
     ToolApprovalGrantedEvent,
     ToolApprovalRequestedEvent,
@@ -70,6 +74,11 @@ __all__ = [
     "ToolApprovalRequestedEvent",
     "ToolApprovalGrantedEvent",
     "ToolApprovalDeniedEvent",
+    # Streaming events
+    "StreamStartedEvent",
+    "StreamChunkEvent",
+    "StreamCompletedEvent",
+    "StreamErrorEvent",
     # Tracer / sinks
     "EventSink",
     "ExecutionTracer",
