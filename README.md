@@ -290,12 +290,12 @@ Scooper provides **opt-in safety controls** for tool execution. When using `Safe
 
 ### Safety Principles
 
-- 🔒 **Model is never the authority**: When using SafeToolRegistry, all permission checks are enforced in Python
-- 🚫 **Fail closed**: Approval-required tools fail without approval mechanism
-- ⚡ **Pre-execution enforcement**: Checks run before side effects occur (with SafeToolRegistry)
-- 📊 **Execution limits**: Prevent runaway tool usage (with SafeToolRegistry)
-- 🎯 **Explicit policies**: Allowlist/denylist with clear precedence rules
-- ⚠️ **Opt-in by design**: Regular `ToolRegistry` has NO safety controls - use `SafeToolRegistry`
+-  **Model is never the authority**: When using SafeToolRegistry, all permission checks are enforced in Python
+-  **Fail closed**: Approval-required tools fail without approval mechanism
+-  **Pre-execution enforcement**: Checks run before side effects occur (with SafeToolRegistry)
+-  **Execution limits**: Prevent runaway tool usage (with SafeToolRegistry)
+-  **Explicit policies**: Allowlist/denylist with clear precedence rules
+-  **Opt-in by design**: Regular `ToolRegistry` has NO safety controls - use `SafeToolRegistry`
 
 ### Permission Levels
 
