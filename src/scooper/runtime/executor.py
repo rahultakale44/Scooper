@@ -217,10 +217,13 @@ class AgentExecutor:
 
         When ``config.execution_timeout_s > 0``, the entire run is wrapped in
         ``asyncio.wait_for``.  On timeout, an ``execution.timed_out`` event is
-        emitted and ``ExecutionResult(stop_reason="timed_out")`` is returned.
+        emitted and ``ExecutionResult(stop_reason="timed_out")`` is returned
+        with accurate ``iterations`` and ``tool_calls_made`` values reflecting
+        work completed before the deadline.
 
         ``asyncio.CancelledError`` propagates correctly: an
-        ``execution.cancelled`` event is emitted and the error re-raised.
+        ``execution.cancelled`` event is emitted with accurate counters and
+        the error re-raised.
 
         Args:
             agent: The agent to execute
@@ -232,39 +235,42 @@ class AgentExecutor:
         tracer = self._make_tracer(agent.name)
         timeout = self.config.execution_timeout_s
 
+        # Shared accounting containers written by _run_loop at each loop
+        # boundary.  Single-element lists are the simplest mutable containers
+        # that work across coroutine suspension without introducing any shared
+        # executor state.  Each execute() call creates its own independent pair
+        # so concurrent invocations cannot interfere with one another.
+        iteration_ref: list[int] = [0]
+        tool_calls_ref: list[int] = [0]
+
         if timeout > 0:
-            # Track iteration/tool state for the timeout event.  We use a
-            # mutable container so the inner coroutine can update it.
-            _state: dict[str, int] = {"iterations": 0, "tool_calls": 0}
-
-            async def _run_with_state_tracking() -> ExecutionResult:
-                result = await self._run_loop(
-                    agent=agent,
-                    task=task,
-                    tracer=tracer,
-                    conversation_history=[],
-                    session_id=None,
-                )
-                _state["iterations"] = result.iterations
-                _state["tool_calls"] = result.tool_calls_made
-                return result
-
             try:
-                return await asyncio.wait_for(_run_with_state_tracking(), timeout=timeout)
+                return await asyncio.wait_for(
+                    self._run_loop(
+                        agent=agent,
+                        task=task,
+                        tracer=tracer,
+                        conversation_history=[],
+                        session_id=None,
+                        iteration_ref=iteration_ref,
+                        tool_calls_ref=tool_calls_ref,
+                    ),
+                    timeout=timeout,
+                )
             except asyncio.TimeoutError:
                 logger.error(f"Execution timed out after {timeout}s for agent '{agent.name}'")
                 await tracer.emit(
                     tracer.make_execution_timed_out(
                         timeout_s=timeout,
-                        iterations=_state["iterations"],
-                        tool_calls_made=_state["tool_calls"],
+                        iterations=iteration_ref[0],
+                        tool_calls_made=tool_calls_ref[0],
                     )
                 )
                 return ExecutionResult(
                     success=False,
-                    iterations=_state["iterations"],
+                    iterations=iteration_ref[0],
                     stop_reason="timed_out",
-                    tool_calls_made=_state["tool_calls"],
+                    tool_calls_made=tool_calls_ref[0],
                     execution_id=tracer.execution_id,
                     error=f"Execution timed out after {timeout}s",
                 )
@@ -272,26 +278,23 @@ class AgentExecutor:
                 logger.warning(f"Execution cancelled for agent '{agent.name}'")
                 await tracer.emit(
                     tracer.make_execution_cancelled(
-                        iterations=_state["iterations"],
-                        tool_calls_made=_state["tool_calls"],
+                        iterations=iteration_ref[0],
+                        tool_calls_made=tool_calls_ref[0],
                     )
                 )
                 raise
 
         # No timeout — run directly but still catch CancelledError for the event
-        iteration_ref: list[int] = [0]
-        tool_calls_ref: list[int] = [0]
         try:
-            result = await self._run_loop(
+            return await self._run_loop(
                 agent=agent,
                 task=task,
                 tracer=tracer,
                 conversation_history=[],
                 session_id=None,
+                iteration_ref=iteration_ref,
+                tool_calls_ref=tool_calls_ref,
             )
-            iteration_ref[0] = result.iterations
-            tool_calls_ref[0] = result.tool_calls_made
-            return result
         except asyncio.CancelledError:
             logger.warning(f"Execution cancelled for agent '{agent.name}'")
             await tracer.emit(
@@ -310,6 +313,8 @@ class AgentExecutor:
         conversation_history: list[Message],
         session_id: str | None,
         model_provider_override: ModelProvider | None = None,
+        iteration_ref: list[int] | None = None,
+        tool_calls_ref: list[int] | None = None,
     ) -> ExecutionResult:
         """Core execution loop shared by all executor subclasses.
 
@@ -325,6 +330,13 @@ class AgentExecutor:
                 concurrent executions never mutate or race on the shared
                 ``executor.model_provider`` attribute.  When None (all
                 non-streaming callers), behaviour is unchanged.
+            iteration_ref: Optional single-element list; written at each
+                iteration boundary so callers can read accurate counts even
+                when this coroutine is cancelled mid-flight.  When None, a
+                private container is used (backward compatible).
+            tool_calls_ref: Optional single-element list; written after each
+                tool call completes so callers see accurate counts on timeout
+                or cancellation.  When None, a private container is used.
 
         Returns:
             ExecutionResult with the execution outcome
@@ -338,6 +350,12 @@ class AgentExecutor:
 
         max_iterations = agent.config.max_iterations or self.config.max_iterations
         resumed = len(conversation_history) > 0
+
+        # Use caller-supplied containers if provided, otherwise use private ones.
+        # This keeps existing callers backward compatible and lets execute() and
+        # session_executor read accurate counts even on timeout/cancellation.
+        _iter_ref = iteration_ref if iteration_ref is not None else [0]
+        _tool_ref = tool_calls_ref if tool_calls_ref is not None else [0]
 
         # Emit execution.started
         await tracer.emit(
@@ -383,6 +401,7 @@ class AgentExecutor:
             # Main loop
             for iteration in range(max_iterations):
                 iteration_count = iteration + 1
+                _iter_ref[0] = iteration_count  # keep caller-visible count current
                 logger.debug(f"Iteration {iteration_count}/{max_iterations}")
 
                 request = ModelRequest(
@@ -481,6 +500,7 @@ class AgentExecutor:
 
                         tool_calls_made += 1
                         tool_msg = await self._execute_tool_call(tool_call, tracer, tool_calls_made)
+                        _tool_ref[0] = tool_calls_made  # update after tool completes
                         conversation.append(tool_msg)
                         await self._on_new_message(session_id, tool_msg)
 

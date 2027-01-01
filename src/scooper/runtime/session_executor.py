@@ -131,6 +131,12 @@ class PersistentAgentExecutor(AgentExecutor):
 
         import asyncio as _asyncio
 
+        # Shared accounting containers — same pattern as execute().
+        # _run_loop writes into these at each loop boundary so timeout and
+        # cancellation handlers can report accurate progress.
+        iteration_ref: list[int] = [0]
+        tool_calls_ref: list[int] = [0]
+
         timeout = self.config.execution_timeout_s
         result: ExecutionResult | None = None
         try:
@@ -140,6 +146,8 @@ class PersistentAgentExecutor(AgentExecutor):
                 tracer=tracer,
                 conversation_history=conversation_history,
                 session_id=session_id,
+                iteration_ref=iteration_ref,
+                tool_calls_ref=tool_calls_ref,
             )
             if timeout > 0:
                 try:
@@ -150,17 +158,17 @@ class PersistentAgentExecutor(AgentExecutor):
                     )
                     result = ExecutionResult(
                         success=False,
-                        iterations=0,
+                        iterations=iteration_ref[0],
                         stop_reason="timed_out",
-                        tool_calls_made=0,
+                        tool_calls_made=tool_calls_ref[0],
                         execution_id=tracer.execution_id,
                         error=f"Execution timed out after {timeout}s",
                     )
                     await tracer.emit(
                         tracer.make_execution_timed_out(
                             timeout_s=timeout,
-                            iterations=0,
-                            tool_calls_made=0,
+                            iterations=iteration_ref[0],
+                            tool_calls_made=tool_calls_ref[0],
                         )
                     )
             else:
@@ -171,9 +179,9 @@ class PersistentAgentExecutor(AgentExecutor):
             # The CancelledError is re-raised after persisting.
             result = ExecutionResult(
                 success=False,
-                iterations=0,
+                iterations=iteration_ref[0],
                 stop_reason="cancelled",
-                tool_calls_made=0,
+                tool_calls_made=tool_calls_ref[0],
                 execution_id=tracer.execution_id,
                 error="Execution was cancelled",
             )
