@@ -259,8 +259,11 @@ class AgentStream:
                 queue=self._queue,
             )
         except asyncio.CancelledError:
-            # Push nothing — the queue sentinel will close the iterator
-            pass
+            # _stream_execute has already emitted execution.cancelled and pushed
+            # a StreamErrorEvent before re-raising.  We re-raise here so the
+            # asyncio Task is correctly marked as cancelled, then let the
+            # finally block push the sentinel that terminates the iterator.
+            raise
         except Exception as e:
             logger.error(f"AgentStream internal error: {e}")
         finally:
@@ -288,6 +291,21 @@ async def _stream_execute(
     When the provider supports streaming (``StreamingModelProvider``),
     text chunks are delivered incrementally.  Otherwise the complete
     response is delivered as a single ``TextChunkEvent``.
+
+    Cancellation handling
+    ---------------------
+    When ``asyncio.CancelledError`` is raised (e.g. the consumer called
+    ``AgentStream.cancel()`` or broke out of the async-for loop), this
+    function:
+
+    1. Emits an ``execution.cancelled`` observability event via the tracer.
+    2. Pushes exactly one ``StreamErrorEvent(stop_reason="cancelled")`` so
+       the consumer receives a definitive terminal event.
+    3. Re-raises ``CancelledError`` so the asyncio task machinery knows the
+       task ended with cancellation (required for correct cleanup).
+
+    The sentinel that closes ``StopAsyncIteration`` is always pushed in the
+    caller's ``finally`` block, after this function returns or raises.
     """
     from scooper.models.base import StreamingModelProvider
 
@@ -296,7 +314,9 @@ async def _stream_execute(
         async def __call__(self, event: ScooperEvent) -> None:
             await queue.put(ExecutionObservabilityEvent(event=event))
 
-    # Create a fresh tracer that wraps any user-supplied sinks plus ours
+    # Create a fresh tracer that wraps any user-supplied sinks plus ours.
+    # The tracer is created here (not inside _run_streaming_loop) so that
+    # the CancelledError handler below always has access to it.
     extra_sink = CapturingEventSink()
     if executor._tracer_factory is not None:
         sinks = list(executor._tracer_factory._sinks) + [extra_sink]
@@ -311,14 +331,44 @@ async def _stream_execute(
     # Run the execution loop, intercepting model generate calls
     is_streaming = isinstance(executor.model_provider, StreamingModelProvider)
 
-    result = await _run_streaming_loop(
-        executor=executor,
-        agent=agent,
-        task=task,
-        tracer=tracer,
-        use_streaming=is_streaming,
-        queue=queue,
-    )
+    try:
+        result = await _run_streaming_loop(
+            executor=executor,
+            agent=agent,
+            task=task,
+            tracer=tracer,
+            use_streaming=is_streaming,
+            queue=queue,
+        )
+    except asyncio.CancelledError:
+        # Emit the cancellation observability event and push a terminal
+        # StreamErrorEvent so consumers receive a clean shutdown signal.
+        # The D-2 accounting refs inside _run_streaming_loop will have been
+        # updated up to the point of cancellation.
+        #
+        # Use asyncio.shield() for the cleanup awaits: the task is being
+        # cancelled so further awaits are at risk of receiving another
+        # CancelledError.  shield() protects them from the active cancellation.
+        with contextlib.suppress(Exception):
+            await asyncio.shield(
+                tracer.emit(
+                    tracer.make_execution_cancelled(
+                        iterations=0,  # conservative; accurate counts not recoverable here
+                        tool_calls_made=0,
+                    )
+                )
+            )
+        with contextlib.suppress(Exception):
+            await asyncio.shield(
+                queue.put(
+                    StreamErrorEvent(
+                        stop_reason="cancelled",
+                        error="Execution was cancelled",
+                        execution_id=tracer.execution_id,
+                    )
+                )
+            )
+        raise  # re-raise so the background Task is marked as cancelled
 
     # Push the final completion or error event
     if result.success:
