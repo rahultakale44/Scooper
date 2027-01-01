@@ -309,6 +309,7 @@ class AgentExecutor:
         tracer: ExecutionTracer,
         conversation_history: list[Message],
         session_id: str | None,
+        model_provider_override: ModelProvider | None = None,
     ) -> ExecutionResult:
         """Core execution loop shared by all executor subclasses.
 
@@ -318,11 +319,22 @@ class AgentExecutor:
             tracer: Per-execution tracer (carries execution_id, session_id)
             conversation_history: Pre-existing messages for resumed sessions
             session_id: Persistent session identifier (None for stateless runs)
+            model_provider_override: Optional execution-local provider used in
+                place of ``self.model_provider`` for this execution only.  The
+                streaming path passes a per-stream interceptor here so that
+                concurrent executions never mutate or race on the shared
+                ``executor.model_provider`` attribute.  When None (all
+                non-streaming callers), behaviour is unchanged.
 
         Returns:
             ExecutionResult with the execution outcome
         """
         logger.info(f"Starting execution for agent '{agent.name}' on task: {task}")
+
+        # Execution-local provider resolution: explicit parameter first, the
+        # executor's shared provider only as the default.  Never assigned back
+        # onto the executor, so concurrent executions cannot interfere.
+        provider = model_provider_override or self.model_provider
 
         max_iterations = agent.config.max_iterations or self.config.max_iterations
         resumed = len(conversation_history) > 0
@@ -339,7 +351,7 @@ class AgentExecutor:
 
         try:
             # Health check
-            is_healthy = await self.model_provider.health_check()
+            is_healthy = await provider.health_check()
             if not is_healthy:
                 logger.error("Model provider health check failed")
                 result = ExecutionResult(
@@ -388,8 +400,10 @@ class AgentExecutor:
 
                 # Use _generate_with_retry which handles retry policy internally
                 # and emits model.request.completed / model.request.failed events.
+                # The execution-local provider is passed explicitly so retries
+                # target the same provider this execution resolved.
                 response: ModelResponse = await self._generate_with_retry(
-                    request, tracer, iteration_count
+                    request, tracer, iteration_count, provider
                 )
 
                 if response.response_type == "text":
@@ -611,8 +625,9 @@ class AgentExecutor:
         request: ModelRequest,
         tracer: ExecutionTracer,
         iteration: int,
+        provider: ModelProvider | None = None,
     ) -> ModelResponse:
-        """Call model_provider.generate() with optional retry on transient failures.
+        """Call a model provider's generate() with optional retry on transient failures.
 
         Only ``ModelProviderConnectionError`` and ``ModelProviderResponseError``
         are retried.  All other exceptions propagate immediately.
@@ -624,6 +639,11 @@ class AgentExecutor:
             request: The model request to send.
             tracer: Current execution tracer for event emission.
             iteration: 1-based iteration index for event correlation.
+            provider: Optional execution-local provider to call instead of
+                ``self.model_provider``.  Used by the streaming path so each
+                execution resolves its own interceptor without mutating the
+                shared executor attribute.  When None, the shared provider is
+                used exactly as before.
 
         Returns:
             ModelResponse on success.
@@ -632,13 +652,14 @@ class AgentExecutor:
             ModelProviderRetryExhaustedError: When all attempts fail.
             Any non-retryable exception from the provider.
         """
+        call_provider = provider or self.model_provider
         policy = self.config.retry_policy
         max_attempts = policy.max_attempts if policy else 1
 
         for attempt in range(1, max_attempts + 1):
             try:
                 model_start = time.monotonic()
-                response = await self.model_provider.generate(request)
+                response = await call_provider.generate(request)
                 model_elapsed_ms = (time.monotonic() - model_start) * 1000.0
 
                 tool_call_count = len(response.tool_calls) if response.tool_calls else 0

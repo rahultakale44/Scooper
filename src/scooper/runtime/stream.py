@@ -26,9 +26,14 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
-from scooper.models.base import ModelRequest, ModelResponse, StreamingModelProvider
+from scooper.models.base import (
+    ModelProvider,
+    ModelRequest,
+    ModelResponse,
+    StreamingModelProvider,
+)
 from scooper.observability.events import ScooperEvent
 from scooper.observability.tracer import ExecutionTracer
 from scooper.runtime.agent import Agent
@@ -351,7 +356,9 @@ async def _run_streaming_loop(
     timeout = executor.config.execution_timeout_s
 
     if not use_streaming:
-        # Non-streaming path: delegate entirely to the existing executor
+        # Non-streaming path: delegate entirely to the existing executor.
+        # No provider override — the shared executor provider is used directly,
+        # exactly as execute() does.
         coro = executor._run_loop(
             agent=agent,
             task=task,
@@ -359,56 +366,48 @@ async def _run_streaming_loop(
             conversation_history=[],
             session_id=None,
         )
-        if timeout > 0:
-            try:
-                return await asyncio.wait_for(coro, timeout=timeout)
-            except asyncio.TimeoutError:
-                return ExecutionResult(
-                    success=False,
-                    iterations=0,
-                    stop_reason="timed_out",
-                    tool_calls_made=0,
-                    execution_id=tracer.execution_id,
-                    error=f"Execution timed out after {timeout}s",
-                )
-        return await coro
-
-    # Streaming path: we need to intercept generate() calls and deliver chunks.
-    from scooper.models.base import StreamingModelProvider as _SMP
-
-    assert isinstance(executor.model_provider, _SMP)
-
-    interceptor = _StreamingInterceptor(
-        provider=executor.model_provider,
-        queue=queue,
-        tracer=tracer,
-    )
-
-    original_provider = executor.model_provider
-    executor.model_provider = interceptor  # type: ignore[assignment]
-    try:
+    else:
+        # Streaming path: build this execution's interceptor around the shared
+        # provider and pass it EXPLICITLY through the loop.  The shared
+        # ``executor.model_provider`` attribute is never read for routing
+        # during the run and never mutated, so concurrent streams cannot
+        # observe or clobber one another's interceptor (fixes ST-1 / D-1).
+        # The isinstance check narrows the declared ModelProvider attribute
+        # to StreamingModelProvider; it can only observe the shared provider
+        # because this code path never installs anything onto the executor.
+        base_provider = executor.model_provider
+        assert isinstance(base_provider, StreamingModelProvider)
+        interceptor = _StreamingInterceptor(
+            provider=base_provider,
+            queue=queue,
+            tracer=tracer,
+        )
+        # The interceptor structurally satisfies ModelProvider (generate +
+        # health_check); the executor's loop consumes it as an execution-local
+        # provider without touching executor.model_provider.
+        override = cast(ModelProvider, interceptor)
         coro = executor._run_loop(
             agent=agent,
             task=task,
             tracer=tracer,
             conversation_history=[],
             session_id=None,
+            model_provider_override=override,
         )
-        if timeout > 0:
-            try:
-                return await asyncio.wait_for(coro, timeout=timeout)
-            except asyncio.TimeoutError:
-                return ExecutionResult(
-                    success=False,
-                    iterations=0,
-                    stop_reason="timed_out",
-                    tool_calls_made=0,
-                    execution_id=tracer.execution_id,
-                    error=f"Execution timed out after {timeout}s",
-                )
-        return await coro
-    finally:
-        executor.model_provider = original_provider
+
+    if timeout > 0:
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        except asyncio.TimeoutError:
+            return ExecutionResult(
+                success=False,
+                iterations=0,
+                stop_reason="timed_out",
+                tool_calls_made=0,
+                execution_id=tracer.execution_id,
+                error=f"Execution timed out after {timeout}s",
+            )
+    return await coro
 
 
 class _StreamingInterceptor:
